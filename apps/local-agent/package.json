@@ -1,0 +1,30 @@
+{
+  "name": "@ccp/local-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "central-agent": "./dist/cli-entry.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@ccp/logging": "workspace:*",
+    "@ccp/protocol": "workspace:*",
+    "@ccp/shared-types": "workspace:*",
+    "@ccp/validation": "workspace:*",
+    "diff": "^7.0.0",
+    "picomatch": "^4.0.2",
+    "ws": "^8.18.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/diff": "^7.0.0",
+    "@types/picomatch": "^3.0.2",
+    "@types/ws": "^8.5.13"
+  }
+}

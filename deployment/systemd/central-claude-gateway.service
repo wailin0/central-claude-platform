@@ -1,0 +1,40 @@
+[Unit]
+Description=Central Claude Platform gateway
+Documentation=file:///opt/central-claude/docs/DEPLOYMENT.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=claudehost
+Group=claudehost
+WorkingDirectory=/opt/central-claude
+EnvironmentFile=/etc/central-claude/central-claude.env
+ExecStart=/usr/bin/node /opt/central-claude/apps/server/dist/cli.js serve
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+KillMode=mixed
+
+# Logs go to journald as structured JSON.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=central-claude-gateway
+
+# Limits (tune for your VPS and expected concurrent sessions).
+LimitNOFILE=65536
+# MemoryMax=2G
+
+# Hardening. The child Claude CLI processes run as the same user, so /home/claudehost
+# and the data directory must stay writable.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/central-claude /var/log/central-claude /home/claudehost
+
+[Install]
+WantedBy=multi-user.target

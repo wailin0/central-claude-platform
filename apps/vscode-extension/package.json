@@ -1,0 +1,145 @@
+{
+  "name": "central-claude",
+  "displayName": "Central Claude",
+  "description": "Chat with a centrally hosted Claude Code runtime from your local VS Code workspace.",
+  "version": "0.1.0",
+  "publisher": "central-claude",
+  "private": true,
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onView:centralClaude.chatView",
+    "onCommand:centralClaude.connect",
+    "onCommand:centralClaude.pairDevice"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "centralClaude",
+          "title": "Central Claude",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "centralClaude": [
+        {
+          "type": "webview",
+          "id": "centralClaude.chatView",
+          "name": "Central Claude"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "centralClaude.connect",
+        "title": "Central Claude: Connect",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "centralClaude.disconnect",
+        "title": "Central Claude: Disconnect",
+        "icon": "$(debug-disconnect)"
+      },
+      {
+        "command": "centralClaude.pairDevice",
+        "title": "Central Claude: Pair Device",
+        "icon": "$(link)"
+      },
+      {
+        "command": "centralClaude.registerWorkspace",
+        "title": "Central Claude: Register Workspace",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "centralClaude.unregisterWorkspace",
+        "title": "Central Claude: Unregister Workspace",
+        "icon": "$(folder-active)"
+      },
+      {
+        "command": "centralClaude.newSession",
+        "title": "Central Claude: New Session",
+        "icon": "$(add)"
+      },
+      {
+        "command": "centralClaude.resumeSession",
+        "title": "Central Claude: Resume Session",
+        "icon": "$(debug-start)"
+      },
+      {
+        "command": "centralClaude.stopSession",
+        "title": "Central Claude: Stop Session",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "centralClaude.showSessionLogs",
+        "title": "Central Claude: Show Session Logs",
+        "icon": "$(output)"
+      },
+      {
+        "command": "centralClaude.revokeDevice",
+        "title": "Central Claude: Revoke Device (admin only)",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "centralClaude.refresh",
+        "title": "Central Claude: Refresh",
+        "icon": "$(refresh)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "centralClaude.newSession",
+          "when": "view == centralClaude.chatView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "centralClaude.registerWorkspace",
+          "when": "view == centralClaude.chatView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "centralClaude.refresh",
+          "when": "view == centralClaude.chatView",
+          "group": "navigation@3"
+        },
+        {
+          "command": "centralClaude.pairDevice",
+          "when": "view == centralClaude.chatView",
+          "group": "overflow@1"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Central Claude",
+      "properties": {
+        "centralClaude.agentUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:43110",
+          "description": "Loopback URL of the local Central Claude agent (must be 127.0.0.1 or localhost)."
+        },
+        "centralClaude.agentHome": {
+          "type": "string",
+          "default": "~/.central-claude-agent",
+          "description": "Local agent data directory containing ipc-token. Used to read the loopback API token; never put secrets in settings."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.7.2"
+  }
+}

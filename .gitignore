@@ -1,0 +1,11 @@
+node_modules/
+dist/
+out/
+*.tsbuildinfo
+.data/
+*.log
+.DS_Store
+.env
+.env.*
+coverage/
+apps/vscode-extension/*.vsix
