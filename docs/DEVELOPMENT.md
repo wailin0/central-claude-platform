@@ -8,18 +8,18 @@
 
 ## 2. Layout
 
-| Path                    | Description                                                                                                       |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `packages/protocol`     | Zod schemas for wire messages, operations, pairing API, correlation rules                                         |
-| `packages/shared-types` | Shared TS types, `DEFAULT_EXCLUSIONS`, `DEFAULT_TASKS`, `DEFAULT_MCP_TOOLS`                                       |
-| `packages/validation`   | Path confinement, traversal/absolute/symlink handling, exclusion matcher                                          |
-| `packages/logging`      | JSON logger with recursive secret redaction and `silentLogger`                                                    |
-| `apps/server`           | Gateway (`central-server`): HTTP admin/pairing, WSS `/ws`, IPC socket, sessions, SQLite, CLI                      |
-| `apps/local-agent`      | On-device agent (`central-agent`): workspace registry, FS/git/patch/task ops, approvals, loopback IPC, WSS client |
-| `apps/mcp-bridge`       | Stdio MCP server run by Claude CLI per session                                                                    |
-| `apps/vscode-extension` | VS Code extension (webview UI + loopback client)                                                                  |
-| `tests/integration`     | End-to-end tests over real sockets and the real MCP bridge                                                        |
-| `docs/`, `deployment/`  | Documentation and VPS deployment assets                                                                           |
+| Path                    | Description                                                                                                                                     |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/protocol`     | Zod schemas for wire messages, operations, pairing API, correlation rules                                                                       |
+| `packages/shared-types` | Shared TS types, `DEFAULT_EXCLUSIONS`, `DEFAULT_TASKS`, `DEFAULT_MCP_TOOLS`                                                                     |
+| `packages/validation`   | Path confinement, traversal/absolute/symlink handling, exclusion matcher                                                                        |
+| `packages/logging`      | JSON logger with recursive secret redaction and `silentLogger`                                                                                  |
+| `apps/server`           | Gateway (`central-server`): HTTP admin/pairing/account API, admin website `/admin`, WSS `/ws`, IPC socket, sessions, usage capture, SQLite, CLI |
+| `apps/local-agent`      | On-device agent (`central-agent`): account login/sign-out, workspace registry, FS/git/patch/task ops, approvals, loopback IPC, WSS client       |
+| `apps/mcp-bridge`       | Stdio MCP server run by Claude CLI per session                                                                                                  |
+| `apps/vscode-extension` | VS Code extension (webview UI with account sign-in + loopback client)                                                                           |
+| `tests/integration`     | End-to-end tests over real sockets and the real MCP bridge                                                                                      |
+| `docs/`, `deployment/`  | Documentation and VPS deployment assets                                                                                                         |
 
 ## 3. Common commands
 
@@ -49,41 +49,47 @@ versions — expected and harmless.
 # Terminal 1: gateway on http://127.0.0.1:3000 with deterministic mock Claude runner
 CCP_CLAUDE_MOCK=1 CCP_DATA_DIR=.data CCP_OWNER_TOKEN=dev-owner-token pnpm server
 
-# Terminal 2: issue a pairing code (uses the same CCP_DATA_DIR)
-CCP_DATA_DIR=.data pnpm server pairing-code --ttl 300
+# Terminal 2: create an admin account (or open http://127.0.0.1:3000/admin and use the setup form)
+CCP_DATA_DIR=.data node apps/server/dist/cli.js account create admin --role admin \
+  --display-name "Dev Owner" --password "dev-password-123"
 
 # Terminal 3: local agent (loopback IPC on 127.0.0.1:43110)
 pnpm agent
 
-# Terminal 4: pair, register a workspace, create a session (via the agent IPC or CLI)
-node apps/local-agent/dist/cli.js pair --vps http://127.0.0.1:3000 --code <CODE> --name "Dev Laptop"
-node apps/local-agent/dist/cli.js workspaces add "$PWD" --name "Repo"
+# Terminal 4: sign in with the account, register a workspace, create a session
+node apps/local-agent/dist/cli-entry.js login --vps http://127.0.0.1:3000 \
+  --username admin --password "dev-password-123" --name "Dev Laptop"
+node apps/local-agent/dist/cli-entry.js workspaces add "$PWD" --name "Repo"
 ```
 
-You can also pair over the loopback IPC directly:
+You can also sign in over the loopback IPC directly (pairing via `POST /api/pair` still works as
+a fallback when a pairing code was issued with `pnpm server pairing-code`):
 
 ```bash
 TOKEN=$(cat ~/.central-claude-agent/ipc-token)
-curl -s -X POST http://127.0.0.1:43110/api/pair \
+curl -s -X POST http://127.0.0.1:43110/api/login \
   -H "x-agent-token: $TOKEN" -H 'content-type: application/json' \
-  -d '{"vpsUrl":"http://127.0.0.1:3000","code":"<CODE>","displayName":"Dev Laptop"}'
+  -d '{"vpsUrl":"http://127.0.0.1:3000","username":"admin","password":"dev-password-123","displayName":"Dev Laptop"}'
 ```
 
 Without `CCP_CLAUDE_MOCK=1` the gateway spawns `claude` from `CCP_CLAUDE_BIN`. `http://` is accepted
-for loopback URLs only; remote URLs must be `https://`.
+for loopback URLs only; remote URLs must be `https://` unless the local agent sets
+`CCP_ALLOW_INSECURE_HTTP=true`.
 
 ## 5. Tests
 
-| Suite                                 | What it covers                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `packages/logging/test`               | Redaction of keys/patterns, depth/length bounds, logger output                                                                                                                                                                                                                                                                                                                                                                  |
-| `packages/protocol/test`              | Envelopes, strict schemas, size limits, correlation rules, MCP tool argument strictness                                                                                                                                                                                                                                                                                                                                         |
-| `packages/validation/test`            | Traversal/absolute/UNC/`~` rejection, symlink escape, exclusion patterns, workspace-relative non-existent paths                                                                                                                                                                                                                                                                                                                 |
-| `apps/server/test/runner.test.ts`     | CLI args/env scrubbing, mock runner prompt/stop lifecycle, stream-json normalisation                                                                                                                                                                                                                                                                                                                                            |
-| `apps/local-agent/test`               | Workspace registry, FS read/list/search, exclusions, git ops, patch proposal/conflict/expiry, task allowlist/env, approval timeouts/cancellation, operation dispatch                                                                                                                                                                                                                                                            |
-| `tests/integration/pairing.test.ts`   | Health, owner-token admin, disabled admin, single-use/expired pairing codes, credential hashing, audit, rate limit                                                                                                                                                                                                                                                                                                              |
-| `tests/integration/platform.test.ts`  | Local IPC (token/Host/Origin), SSE, WS auth + negative protocol tests, correlation/timeouts/late responses, session ownership, MCP bridge over real stdio + SDK client, exclusions/traversal/absolute/argument injection, git, patch approval/deny/conflict/no-reuse, task approval/deny/unknown/extra-args/timeout, prompt streaming, history/logs, stop/resume + token rotation, disconnect/reconnect + no replay, revocation |
-| `tests/integration/retention.test.ts` | Defaults/config, transcript 30-day and audit 90-day sweeps with injected clock, active session skip, pairing code purge                                                                                                                                                                                                                                                                                                         |
+| Suite                                 | What it covers                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/logging/test`               | Redaction of keys/patterns, depth/length bounds, logger output                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `packages/protocol/test`              | Envelopes, strict schemas, size limits, correlation rules, MCP tool argument strictness                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `packages/validation/test`            | Traversal/absolute/UNC/`~` rejection, symlink escape, exclusion patterns, workspace-relative non-existent paths                                                                                                                                                                                                                                                                                                                                                                              |
+| `apps/server/test/runner.test.ts`     | CLI args/env scrubbing, mock runner prompt/stop lifecycle, stream-json normalisation, usage/model extraction on assistant/result events                                                                                                                                                                                                                                                                                                                                                      |
+| `apps/server/test/auth.test.ts`       | scrypt password hashing/verification, session/device token generation and hashing, production config validation for new rate-limit env vars                                                                                                                                                                                                                                                                                                                                                  |
+| `apps/local-agent/test`               | Workspace registry, FS read/list/search, exclusions, git ops, patch proposal/conflict/expiry, task allowlist/env, approval timeouts/cancellation, operation dispatch                                                                                                                                                                                                                                                                                                                         |
+| `tests/integration/pairing.test.ts`   | Health, owner-token admin, disabled admin, single-use/expired pairing codes, credential hashing, audit, rate limit                                                                                                                                                                                                                                                                                                                                                                           |
+| `tests/integration/accounts.test.ts`  | Admin site status/setup (owner-token and loopback rules), cookie login/logout/me/password, account create/list/disable/enable/password reset, device login success/401/403/429, admin overview + per-account usage detail, disabling revokes devices and blocks WebSockets/requests, usage attribution (`claude-result`, `claude-assistant`, estimated), workspace transfer on re-login, local-agent IPC login/logout, CSP/assets/root redirect, Origin checks, legacy admin API still works |
+| `tests/integration/platform.test.ts`  | Local IPC (token/Host/Origin), SSE, WS auth + negative protocol tests, correlation/timeouts/late responses, session ownership, MCP bridge over real stdio + SDK client, exclusions/traversal/absolute/argument injection, git, patch approval/deny/conflict/no-reuse, task approval/deny/unknown/extra-args/timeout, prompt streaming, history/logs, stop/resume + token rotation, disconnect/reconnect + no replay, revocation                                                              |
+| `tests/integration/retention.test.ts` | Defaults/config, transcript 30-day and audit 90-day sweeps with injected clock, active session skip, pairing code purge                                                                                                                                                                                                                                                                                                                                                                      |
 
 Integration-test notes:
 
@@ -114,7 +120,9 @@ Integration-test notes:
 | `CCP_MISSED_HEARTBEAT_THRESHOLD`   | `3`                            | Missed intervals before disconnect                    |
 | `CCP_PAIRING_TTL_MS`               | `300000`                       | Pairing code lifetime                                 |
 | `CCP_PAIRING_RATE_LIMIT`           | `10`                           | Pairing attempts per IP per window                    |
-| `CCP_PAIRING_RATE_WINDOW_MS`       | `300000`                       | Rate-limit window                                     |
+| `CCP_PAIRING_RATE_WINDOW_MS`       | `300000`                       | Pairing rate-limit window                             |
+| `CCP_LOGIN_RATE_LIMIT`             | `10`                           | Device/admin login + setup attempts per IP per window |
+| `CCP_LOGIN_RATE_WINDOW_MS`         | `300000`                       | Login rate-limit window                               |
 | `CCP_MAX_MESSAGE_BYTES`            | `1048576`                      | WebSocket frame/message limit                         |
 | `CCP_MAX_BODY_BYTES`               | `2097152`                      | HTTP body limit (pairing is capped at 4 KiB)          |
 | `CCP_REQUEST_TIMEOUT_MS`           | `30000`                        | Filesystem/git operation deadline                     |

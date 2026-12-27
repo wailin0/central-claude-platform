@@ -147,8 +147,9 @@ export class CentralClaudeController {
       return;
     }
     if (snap.connected) {
+      const who = snap.account ? ` (${snap.account.username})` : "";
       this.statusBar.text = `$(circle-filled) Central Claude: ${snap.deviceName}`;
-      this.statusBar.tooltip = `Connected to ${snap.vpsUrl} as ${snap.deviceName}${snap.pendingApprovals ? ` — ${snap.pendingApprovals} approval(s) pending` : ""}`;
+      this.statusBar.tooltip = `Connected to ${snap.vpsUrl} as ${snap.deviceName}${who}${snap.pendingApprovals ? ` — ${snap.pendingApprovals} approval(s) pending` : ""}`;
     } else {
       this.statusBar.text = "$(sync~spin) Central Claude: connecting";
       this.statusBar.tooltip = `Connection: ${snap.connection.state}${snap.connection.lastError ? ` (${snap.connection.lastError})` : ""}`;
@@ -307,6 +308,8 @@ export class CentralClaudeController {
       case "proposal":
       case "workspace":
       case "pair":
+      case "login":
+      case "logout":
       case "revoked": {
         void this.refreshSnapshot();
         return;
@@ -414,6 +417,80 @@ export class CentralClaudeController {
       this.notice = "Device paired.";
       await this.refreshSnapshot();
     }, true);
+  }
+
+  /** Signs the local agent in with a server account (username + password). */
+  async loginAccount(
+    vpsUrl: string,
+    username: string,
+    password: string,
+    displayName?: string,
+  ): Promise<void> {
+    await this.runAction(async () => {
+      await this.client.login(vpsUrl, username, password, displayName);
+      await this.refreshSnapshot();
+      const account = this.snapshot?.account;
+      this.notice = account
+        ? `Signed in as ${account.displayName} (@${account.username}).`
+        : "Signed in.";
+      this.postState();
+    }, true);
+  }
+
+  /** Signs out locally: removes the stored device credential and clears identity. */
+  async logoutAccount(): Promise<void> {
+    await this.runAction(async () => {
+      await this.client.logout();
+      this.sessions = [];
+      this.activeSessionId = null;
+      this.transcript = [];
+      this.selectedWorkspaceId = null;
+      await this.refreshSnapshot();
+      this.notice = "Signed out. You can sign in again with your username and password.";
+      this.postState();
+    }, true);
+  }
+
+  /** Command-palette sign-in prompt. */
+  async loginCommand(): Promise<void> {
+    const vpsUrl = await vscode.window.showInputBox({
+      title: "Central Claude: Sign In (1/4)",
+      prompt:
+        "Server URL (https://...; http://<ip>:<port> only if the local agent allows insecure HTTP)",
+      value: this.snapshot?.vpsUrl ?? "https://",
+      ignoreFocusOut: true,
+      validateInput: (v) => {
+        try {
+          const u = new URL(v.trim());
+          if (u.protocol !== "https:" && u.protocol !== "http:") return "Use an http(s) URL";
+          return null;
+        } catch {
+          return "Enter a valid URL";
+        }
+      },
+    });
+    if (!vpsUrl) return;
+    const username = await vscode.window.showInputBox({
+      title: "Central Claude: Sign In (2/4)",
+      prompt: "Username",
+      ignoreFocusOut: true,
+      validateInput: (v) => (v.trim().length < 1 ? "Enter your username" : null),
+    });
+    if (!username) return;
+    const password = await vscode.window.showInputBox({
+      title: "Central Claude: Sign In (3/4)",
+      prompt: "Password",
+      password: true,
+      ignoreFocusOut: true,
+      validateInput: (v) => (v.length < 1 ? "Enter your password" : null),
+    });
+    if (!password) return;
+    const name = await vscode.window.showInputBox({
+      title: "Central Claude: Sign In (4/4)",
+      prompt: "Display name for this computer (optional)",
+      ignoreFocusOut: true,
+    });
+    await this.loginAccount(vpsUrl.trim(), username.trim(), password, name?.trim() || undefined);
   }
 
   async registerWorkspace(folderPath?: string): Promise<void> {
@@ -678,6 +755,50 @@ export class CentralClaudeController {
         await this.disconnect();
         return;
       }
+      case "pairDevice": {
+        await this.pairDevice();
+        return;
+      }
+      case "login": {
+        const vpsUrl = typeof msg.vpsUrl === "string" ? msg.vpsUrl.trim() : "";
+        const username = typeof msg.username === "string" ? msg.username.trim() : "";
+        const password = typeof msg.password === "string" ? msg.password : "";
+        const displayName = typeof msg.displayName === "string" ? msg.displayName.trim() : "";
+        if (!vpsUrl || vpsUrl.length > 2000) {
+          this.setError("Enter the server URL (for example https://claude.example.com).");
+          return;
+        }
+        try {
+          const u = new URL(vpsUrl);
+          if (u.protocol !== "https:" && u.protocol !== "http:") {
+            this.setError(
+              "Server URL must start with https:// (or http:// for a direct-IP dev setup).",
+            );
+            return;
+          }
+        } catch {
+          this.setError("Enter a valid server URL.");
+          return;
+        }
+        if (!username || username.length > 64) {
+          this.setError("Enter your username.");
+          return;
+        }
+        if (!password || password.length > 200) {
+          this.setError("Enter your password.");
+          return;
+        }
+        if (displayName.length > 80) {
+          this.setError("Device name must be 80 characters or fewer.");
+          return;
+        }
+        await this.loginAccount(vpsUrl, username, password, displayName || undefined);
+        return;
+      }
+      case "logout": {
+        await this.logoutAccount();
+        return;
+      }
       case "registerWorkspace": {
         await this.registerWorkspace();
         return;
@@ -844,6 +965,8 @@ export function activate(context: vscode.ExtensionContext): void {
     context.subscriptions.push(vscode.commands.registerCommand(id, fn));
   reg("centralClaude.connect", () => controller.connect());
   reg("centralClaude.disconnect", () => controller.disconnect());
+  reg("centralClaude.login", () => controller.loginCommand());
+  reg("centralClaude.logout", () => controller.logoutAccount());
   reg("centralClaude.pairDevice", () => controller.pairDevice());
   reg("centralClaude.registerWorkspace", () => controller.registerWorkspace());
   reg("centralClaude.unregisterWorkspace", () => controller.unregisterWorkspace());

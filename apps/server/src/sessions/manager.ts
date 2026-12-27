@@ -15,9 +15,11 @@ import type { MetadataStore } from "../db.js";
 import { GatewayError } from "../errors.js";
 import {
   createRunner,
+  extractStreamUsage,
   type ClaudeRunner,
   type RunnerExitInfo,
   type RunnerFactory,
+  type TokenUsage,
 } from "./runner.js";
 
 export type SessionTransport = {
@@ -40,7 +42,25 @@ type Runtime = {
   mcpConfigPath: string;
   seq: number;
   stopping: boolean;
+  /** Usage attribution state for the in-flight turn. */
+  model: string | null;
+  turnInputChars: number;
+  turnOutputChars: number;
+  turnAssistantUsage: TokenUsage[];
+  turnAssistantModel: string | null;
 };
+
+function sumUsage(list: TokenUsage[]): TokenUsage {
+  return list.reduce<TokenUsage>(
+    (acc, u) => ({
+      inputTokens: acc.inputTokens + u.inputTokens,
+      outputTokens: acc.outputTokens + u.outputTokens,
+      cacheCreationInputTokens: acc.cacheCreationInputTokens + u.cacheCreationInputTokens,
+      cacheReadInputTokens: acc.cacheReadInputTokens + u.cacheReadInputTokens,
+    }),
+    { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+  );
+}
 
 export type SessionManagerOptions = {
   store: MetadataStore;
@@ -251,6 +271,11 @@ export class SessionManager {
       mcpConfigPath,
       seq: 0,
       stopping: false,
+      model: null,
+      turnInputChars: 0,
+      turnOutputChars: 0,
+      turnAssistantUsage: [],
+      turnAssistantModel: null,
     };
     this.runtimes.set(session.id, runtime);
 
@@ -331,18 +356,104 @@ export class SessionManager {
     }
   }
 
+  private recordTurnUsage(
+    runtime: Runtime,
+    session: Session,
+    event: Record<string, unknown>,
+  ): void {
+    const resetTurn = () => {
+      runtime.turnInputChars = 0;
+      runtime.turnOutputChars = 0;
+      runtime.turnAssistantUsage = [];
+      runtime.turnAssistantModel = null;
+    };
+
+    const resultUsage = extractStreamUsage(event.usage);
+    let usage: TokenUsage | null = resultUsage;
+    let source = "claude-result";
+    let estimated = false;
+
+    if (!usage && runtime.turnAssistantUsage.length > 0) {
+      // The final result omitted aggregate usage; sum the per-call usage that
+      // Claude reported on its assistant messages instead of guessing.
+      usage = sumUsage(runtime.turnAssistantUsage);
+      source = "claude-assistant";
+    }
+    if (!usage) {
+      // No token counters were reported by the CLI (e.g. mock runner or an older
+      // build). Record a clearly-labelled rough estimate (~4 chars per token).
+      usage = {
+        inputTokens: Math.ceil(runtime.turnInputChars / 4),
+        outputTokens: Math.ceil(runtime.turnOutputChars / 4),
+        cacheCreationInputTokens: 0,
+        cacheReadInputTokens: 0,
+      };
+      source = "estimated";
+      estimated = true;
+    }
+
+    const model =
+      (typeof event.model === "string" && event.model) ||
+      runtime.model ||
+      runtime.turnAssistantModel ||
+      null;
+    const costUsd =
+      typeof event.totalCostUsd === "number" && Number.isFinite(event.totalCostUsd)
+        ? event.totalCostUsd
+        : null;
+    const device = this.store.getDevice(session.deviceId);
+    try {
+      this.store.insertUsageEvent({
+        accountId: device?.userId ?? null,
+        deviceId: session.deviceId,
+        sessionId: session.id,
+        createdAt: this.now(),
+        model,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        cacheCreationTokens: usage.cacheCreationInputTokens,
+        cacheReadTokens: usage.cacheReadInputTokens,
+        costUsd,
+        estimated,
+        source,
+      });
+    } catch (err) {
+      this.logger.warn("Failed to record usage event", {
+        sessionId: session.id,
+        error: String(err),
+      });
+    }
+    resetTurn();
+  }
+
   private handleRunnerEvent(sessionId: string, event: Record<string, unknown>): void {
     const runtime = this.runtimes.get(sessionId);
     if (!runtime) return;
     const session = this.store.getSession(sessionId);
     if (!session) return;
 
+    if (event.type === "system") {
+      if (typeof event.model === "string" && event.model) runtime.model = event.model;
+    } else if (event.type === "assistant") {
+      if (typeof event.text === "string") runtime.turnOutputChars += event.text.length;
+      if (Array.isArray(event.toolCalls)) runtime.turnOutputChars += event.toolCalls.length * 16;
+      if (typeof event.model === "string" && event.model) {
+        runtime.model = event.model;
+        runtime.turnAssistantModel = event.model;
+      }
+      const assistantUsage = extractStreamUsage(event.usage);
+      if (assistantUsage) runtime.turnAssistantUsage.push(assistantUsage);
+    }
+
     const seq = runtime.seq++;
     this.appendLog(session, { ts: this.now(), type: "event", event });
     this.transport.sendSessionEvent(session.deviceId, { sessionId, seq, event });
 
-    if (event.type === "result" && !runtime.stopping && session.state === "running") {
-      this.setState(session, { state: "idle" });
+    if (event.type === "result") {
+      this.recordTurnUsage(runtime, session, event);
+      if (!runtime.stopping && session.state === "running") {
+        this.setState(session, { state: "idle" });
+      }
     }
   }
 
@@ -407,6 +518,7 @@ export class SessionManager {
     }
     try {
       runtime.runner.sendPrompt(text);
+      runtime.turnInputChars += text.length;
     } catch (err) {
       this.audit({
         actorType: "device",
@@ -614,11 +726,14 @@ export class SessionManager {
     }
     const auditDeleted = this.store.purgeAuditBefore(auditCutoffIso);
     const pairingCodesPurged = this.store.purgePairingCodes(nowIso);
-    if (transcriptsDeleted || auditDeleted || pairingCodesPurged) {
+    const usageEventsPurged = this.store.purgeUsageBefore(auditCutoffIso);
+    this.store.purgeAccountSessions(nowIso);
+    if (transcriptsDeleted || auditDeleted || pairingCodesPurged || usageEventsPurged) {
       this.logger.info("Retention sweep completed", {
         transcriptsDeleted,
         auditDeleted,
         pairingCodesPurged,
+        usageEventsPurged,
       });
     }
     return { transcriptsDeleted, auditDeleted, pairingCodesPurged };

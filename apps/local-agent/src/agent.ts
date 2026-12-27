@@ -2,9 +2,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { z } from "zod";
-import type { ApprovalRecord, PatchProposal, Platform } from "@ccp/shared-types";
-import { pairingResponseSchema, type ServerMessage } from "@ccp/protocol";
+import type { AccountPublic, ApprovalRecord, PatchProposal, Platform } from "@ccp/shared-types";
+import {
+  accountLoginResponseSchema,
+  pairingResponseSchema,
+  type ServerMessage,
+} from "@ccp/protocol";
 import { createLogger, type Logger } from "@ccp/logging";
 import { AgentConnection, type ConnectionStatus, type ControlRequestType } from "./connection.js";
 import {
@@ -28,6 +31,7 @@ type PersistedAgentState = {
   serverUrl: string | null;
   deviceId: string | null;
   deviceName: string;
+  account?: AccountPublic | null;
 };
 
 export type AgentEvent = {
@@ -40,6 +44,8 @@ export type AgentEvent = {
     | "session"
     | "revoked"
     | "pair"
+    | "login"
+    | "logout"
     | "workspace-registered";
   data: unknown;
 };
@@ -53,6 +59,8 @@ export type AgentSnapshot = {
   platform: Platform;
   vpsUrl: string | null;
   agentVersion: string;
+  /** Signed-in account when the device was paired with username/password (null for legacy code pairing). */
+  account: AccountPublic | null;
   pendingApprovals: number;
   approvals: ApprovalRecord[];
   workspaces: Array<ReturnType<LocalAgent["publicWorkspace"]>>;
@@ -65,8 +73,6 @@ export type LocalAgentOptions = {
   credentialStore?: CredentialStore;
   logger?: Logger;
 };
-
-type PairingResponse = z.infer<typeof pairingResponseSchema>;
 
 export class LocalAgent {
   readonly config: AgentConfig;
@@ -82,6 +88,7 @@ export class LocalAgent {
   private serverUrl: string | null;
   private deviceId: string | null;
   private deviceName: string;
+  private account: AccountPublic | null;
   private readonly listeners = new Set<(event: AgentEvent) => void>();
   private ipcServer: LocalIpcServer | null = null;
   private ipcTokenValue: string | null = null;
@@ -105,6 +112,7 @@ export class LocalAgent {
     this.serverUrl = persisted?.serverUrl ?? config.serverUrl;
     this.deviceId = persisted?.deviceId ?? config.deviceId;
     this.deviceName = persisted?.deviceName ?? config.deviceName;
+    this.account = persisted?.account ?? null;
     this.config.serverUrl = this.serverUrl;
     this.config.deviceId = this.deviceId;
     this.config.deviceName = this.deviceName;
@@ -248,7 +256,18 @@ export class LocalAgent {
       const serverUrl = typeof raw.serverUrl === "string" ? raw.serverUrl : null;
       const deviceId = typeof raw.deviceId === "string" ? raw.deviceId : null;
       const deviceName = typeof raw.deviceName === "string" ? raw.deviceName : os.hostname();
-      return { version: 1, serverUrl, deviceId, deviceName };
+      let account: AccountPublic | null = null;
+      const a = raw.account as Partial<AccountPublic> | null | undefined;
+      if (
+        a &&
+        typeof a.id === "string" &&
+        typeof a.username === "string" &&
+        typeof a.displayName === "string" &&
+        (a.role === "admin" || a.role === "user")
+      ) {
+        account = { id: a.id, username: a.username, displayName: a.displayName, role: a.role };
+      }
+      return { version: 1, serverUrl, deviceId, deviceName, account };
     } catch {
       return null;
     }
@@ -260,6 +279,7 @@ export class LocalAgent {
       serverUrl: this.serverUrl,
       deviceId: this.deviceId,
       deviceName: this.deviceName,
+      account: this.account,
     };
     const tmp = `${this.stateFile}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { encoding: "utf8", mode: 0o600 });
@@ -277,6 +297,7 @@ export class LocalAgent {
     }
     this.deviceId = null;
     this.serverUrl = null;
+    this.account = null;
     this.config.deviceId = null;
     this.config.serverUrl = null;
     this.persistState();
@@ -284,7 +305,133 @@ export class LocalAgent {
     this.emit({ type: "snapshot", data: this.getSnapshot() });
   }
 
-  // ----- pairing / connection ---------------------------------------------
+  // ----- pairing / account login / connection ------------------------------
+
+  private async adoptIdentity(input: {
+    serverUrl: string;
+    deviceId: string;
+    credential: string;
+    deviceName: string;
+    account: AccountPublic | null;
+    eventType: "pair" | "login";
+  }): Promise<{
+    deviceId: string;
+    deviceName: string;
+    serverUrl: string;
+    account: AccountPublic | null;
+  }> {
+    await this.credentialStore.set(input.deviceId, input.credential);
+
+    // Drop any previous connection before switching identity.
+    this.connection.stop();
+    this.serverUrl = input.serverUrl;
+    this.deviceId = input.deviceId;
+    this.deviceName = input.deviceName;
+    this.account = input.account;
+    this.config.serverUrl = input.serverUrl;
+    this.config.deviceId = input.deviceId;
+    this.config.deviceName = input.deviceName;
+    this.persistState();
+    this.logger.info(input.eventType === "login" ? "Signed in" : "Device paired", {
+      deviceId: input.deviceId,
+      serverUrl: input.serverUrl,
+      ...(input.account ? { username: input.account.username } : {}),
+    });
+    this.emit({
+      type: input.eventType,
+      data: {
+        deviceId: input.deviceId,
+        deviceName: input.deviceName,
+        serverUrl: input.serverUrl,
+        account: input.account,
+      },
+    });
+    this.emit({ type: "snapshot", data: this.getSnapshot() });
+    this.connection.reconnectWithNewIdentity();
+    return {
+      deviceId: input.deviceId,
+      deviceName: input.deviceName,
+      serverUrl: input.serverUrl,
+      account: input.account,
+    };
+  }
+
+  /**
+   * Signs this computer in with a server account (username + password). The
+   * gateway verifies the password and returns a fresh, revocable device
+   * credential; the password itself is never stored by the agent.
+   */
+  async login(input: {
+    vpsUrl: string;
+    username: string;
+    password: string;
+    displayName?: string;
+  }): Promise<{
+    deviceId: string;
+    deviceName: string;
+    serverUrl: string;
+    account: AccountPublic | null;
+  }> {
+    let serverUrl: string;
+    try {
+      serverUrl = normalizeServerUrl(input.vpsUrl, this.config.allowInsecureHttp);
+    } catch (err) {
+      throw new AgentError(
+        "INVALID_VPS_URL",
+        err instanceof Error ? err.message : "Invalid VPS URL",
+      );
+    }
+    const deviceName = (input.displayName?.trim() || os.hostname() || "computer").slice(0, 80);
+    let response: Response;
+    try {
+      response = await fetch(`${serverUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          username: input.username.trim(),
+          password: input.password,
+          displayName: deviceName,
+          platform: this.config.platform,
+          agentVersion: AGENT_VERSION,
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (err) {
+      throw new AgentError(
+        "LOGIN_UNREACHABLE",
+        `Could not reach the VPS: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      throw new AgentError(
+        "LOGIN_FAILED",
+        `VPS returned an invalid response (HTTP ${response.status})`,
+      );
+    }
+    if (!response.ok) {
+      const errBody = body as { error?: { code?: string; message?: string } };
+      throw new AgentError(
+        errBody.error?.code ?? "LOGIN_FAILED",
+        errBody.error?.message ?? `Sign-in failed (HTTP ${response.status})`,
+      );
+    }
+    const parsed = accountLoginResponseSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new AgentError("LOGIN_FAILED", "VPS returned an unexpected login response");
+    }
+    const data = parsed.data;
+    return this.adoptIdentity({
+      serverUrl,
+      deviceId: data.deviceId,
+      credential: data.credential,
+      deviceName,
+      account: data.account,
+      eventType: "login",
+    });
+  }
 
   async pair(input: { vpsUrl: string; code: string; displayName?: string }): Promise<{
     deviceId: string;
@@ -340,23 +487,47 @@ export class LocalAgent {
     if (!parsed.success) {
       throw new AgentError("PAIRING_FAILED", "VPS returned an unexpected pairing response");
     }
-    const data: PairingResponse = parsed.data;
-    await this.credentialStore.set(data.deviceId, data.credential);
+    const data = parsed.data;
+    const adopted = await this.adoptIdentity({
+      serverUrl,
+      deviceId: data.deviceId,
+      credential: data.credential,
+      deviceName,
+      account: null,
+      eventType: "pair",
+    });
+    return {
+      deviceId: adopted.deviceId,
+      deviceName: adopted.deviceName,
+      serverUrl: adopted.serverUrl,
+    };
+  }
 
-    // Drop any previous connection before switching identity.
+  /**
+   * Signs this computer out locally: forgets the device identity and drops the
+   * stored device credential. The device record on the server can still be
+   * revoked from the admin site until then.
+   */
+  async logout(): Promise<{ wasPaired: boolean }> {
+    const priorDeviceId = this.deviceId;
+    const wasPaired = Boolean(priorDeviceId || this.serverUrl);
     this.connection.stop();
-    this.serverUrl = serverUrl;
-    this.deviceId = data.deviceId;
-    this.deviceName = deviceName;
-    this.config.serverUrl = serverUrl;
-    this.config.deviceId = data.deviceId;
-    this.config.deviceName = deviceName;
+    if (priorDeviceId) {
+      try {
+        await this.credentialStore.delete(priorDeviceId);
+      } catch (err) {
+        this.logger.warn("Failed to delete credential during sign-out", { error: String(err) });
+      }
+    }
+    this.serverUrl = null;
+    this.deviceId = null;
+    this.account = null;
+    this.config.serverUrl = null;
+    this.config.deviceId = null;
     this.persistState();
-    this.logger.info("Device paired", { deviceId: data.deviceId, serverUrl });
-    this.emit({ type: "pair", data: { deviceId: data.deviceId, deviceName, serverUrl } });
+    this.emit({ type: "logout", data: { deviceId: priorDeviceId } });
     this.emit({ type: "snapshot", data: this.getSnapshot() });
-    this.connection.reconnectWithNewIdentity();
-    return { deviceId: data.deviceId, deviceName, serverUrl };
+    return { wasPaired };
   }
 
   connect(): void {
@@ -470,6 +641,7 @@ export class LocalAgent {
       platform: this.config.platform,
       vpsUrl: this.serverUrl,
       agentVersion: AGENT_VERSION,
+      account: this.account,
       pendingApprovals: this.approvals.pendingCount(),
       approvals: this.approvals.list(),
       workspaces: this.listWorkspacesPublic(),

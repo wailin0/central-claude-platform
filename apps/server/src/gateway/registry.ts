@@ -39,7 +39,9 @@ export type RegistryOptions = {
   logger: Logger;
   maxPendingPerDevice: number;
   /** Freshly checks the metadata store so revoked devices are rejected immediately. */
-  isDeviceUsable(deviceId: string): { ok: true } | { ok: false; reason: "missing" | "revoked" };
+  isDeviceUsable(
+    deviceId: string,
+  ): { ok: true } | { ok: false; reason: "missing" | "revoked" | "account_disabled" };
   onRevokedDetected?(deviceId: string): void;
 };
 
@@ -123,6 +125,11 @@ export class ConnectionRegistry {
     const usable = this.opts.isDeviceUsable(deviceId);
     if (!usable.ok) {
       if (usable.reason === "revoked") this.opts.onRevokedDetected?.(deviceId);
+      if (usable.reason === "account_disabled") {
+        return Promise.reject(
+          new GatewayError("ACCOUNT_DISABLED", "The account for this device is disabled", 403),
+        );
+      }
       return Promise.reject(
         new GatewayError(
           usable.reason === "revoked" ? "DEVICE_REVOKED" : "DEVICE_NOT_FOUND",

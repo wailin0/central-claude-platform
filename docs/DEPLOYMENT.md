@@ -123,17 +123,24 @@ CCP_TRUST_PROXY=1
 CCP_LOG_LEVEL=info
 CCP_CLAUDE_BIN=/usr/local/bin/claude
 CCP_CLAUDE_MOCK=0
+CCP_LOGIN_RATE_LIMIT=10
+CCP_LOGIN_RATE_WINDOW_MS=300000
 CCP_TRANSCRIPT_RETENTION_DAYS=30
 CCP_AUDIT_RETENTION_DAYS=90
 ```
 
-The file contains the admin token: mode `640 root:claudehost`. Never commit it.
+The file contains the admin token: mode `640 root:claudehost`. Never commit it. Keep
+`CCP_OWNER_TOKEN` set in production: the website setup form requires it to create the first admin
+account when requests arrive through Nginx, and it still protects `/api/admin/*`.
 
-> The admin API is protected by the owner token and denied publicly by the bundled Nginx config.
-> Manage it via SSH (`curl http://127.0.0.1:3000/api/admin/...` with the bearer token, or the CLI
-> commands as `claudehost`). The VS Code extension's "Revoke Device" admin command calls the
-> gateway admin API from the client; if you need it remotely, open an SSH tunnel or an
-> authenticated management path — do not expose `/api/admin/` to the internet.
+> The **owner admin API** (`/api/admin/*`) is protected by the owner token and denied publicly by
+> the bundled Nginx config. Manage it via SSH (`curl http://127.0.0.1:3000/api/admin/...` with the
+> bearer token, or the CLI commands as `claudehost`). The VS Code extension's "Revoke Device" admin
+> command calls the gateway admin API from the client; if you need it remotely, open an SSH tunnel
+> or an authenticated management path — do not expose `/api/admin/` to the internet.
+>
+> The **admin website** (`/admin`) is designed to be reached through Nginx and uses its own
+> username/password accounts (see sections 8 and 9).
 
 ## 7. systemd
 
@@ -162,14 +169,17 @@ sudo nginx -t && sudo systemctl reload nginx
 
 The bundled config:
 
-- Redirects HTTP to HTTPS.
+- Redirects HTTP to HTTPS; `GET /` redirects to `/admin`.
 - Terminates TLS (use certbot or your CA; TLS 1.2+ only).
 - Proxies `/ws` with WebSocket upgrade headers and a long read timeout (heartbeats every 25 s
   keep it alive; set `proxy_read_timeout` ≥ 120 s).
-- Proxies `/api/pair` publicly; **denies `/api/admin/`** and restricts `/health` to loopback/local
-  addresses. Adjust only with an additional access-control layer (VPN, mTLS, IP allowlist).
-- Sets `X-Forwarded-For`/`X-Forwarded-Proto` (required for `CCP_TRUST_PROXY=1`) and
-  `client_max_body_size` above `CCP_MAX_BODY_BYTES` (2 MiB default).
+- Proxies `/api/pair` and `/api/auth/login` publicly with per-IP `limit_req` zones
+  (`ccp_pair`, `ccp_login`); return `429` when exceeded (the gateway has its own limiter too).
+- Proxies the admin website at `/admin` and `/admin/` (which includes `/admin/api/*`).
+- **Denies `/api/admin/`** and restricts `/health` to loopback/local addresses. Adjust only with
+  an additional access-control layer (VPN, mTLS, IP allowlist).
+- Sets `X-Forwarded-For`/`X-Forwarded-Proto` (required for `CCP_TRUST_PROXY=1` and for `Secure`
+  admin cookies) and `client_max_body_size` above `CCP_MAX_BODY_BYTES` (2 MiB default).
 
 Obtain certificates (example with certbot):
 
@@ -178,32 +188,76 @@ sudo apt install -y certbot python3-certbot-nginx
 sudo certbot --nginx -d your.domain.example
 ```
 
-## 9. First pairing and smoke test
+### 8.1 Direct-IP access without a domain (optional, less secure)
+
+If you do not have a domain/TLS certificate yet and want to reach the admin site by server IP:
+
+1. Set `CCP_HOST=0.0.0.0` (and leave `CCP_PORT=3000`) in `/etc/central-claude/central-claude.env`,
+   restart the gateway, and allow TCP 3000 only from your own IP in the firewall/security group
+   (`ufw allow from <your-ip> to any port 3000 proto tcp`). Do **not** open 3000 to the internet.
+2. Browse to `http://<server-ip>:3000/admin`. On first run, the setup form asks for
+   `CCP_OWNER_TOKEN` as the setup token (because the gateway has a token configured and the request
+   is not loopback). Create the first admin, then add user accounts.
+3. In the VS Code extension, sign in with server URL `http://<server-ip>:3000`. The local agent
+   only permits plain `http://` for loopback unless you set `CCP_ALLOW_INSECURE_HTTP=true` in the
+   agent environment.
+
+**Warning:** this is unencrypted HTTP — passwords, session cookies and admin data are visible on
+the network path. Use it only on a trusted LAN or temporarily for testing with a firewall
+allowlist, and move to Nginx TLS (or an SSH tunnel: `ssh -L 3000:127.0.0.1:3000 user@server`
+then browse `http://127.0.0.1:3000/admin`) as soon as possible. With the safe default
+`CCP_HOST=127.0.0.1`, port 3000 is not reachable from outside the VPS at all.
+
+## 9. First admin account, pairing and smoke test
+
+Bootstrap the first admin either through the website (`https://your.domain.example/admin` →
+setup form, entering `CCP_OWNER_TOKEN` as the setup token) or from the CLI on the VPS:
 
 ```bash
-# On the VPS
+# On the VPS (CLI fallback, also works when CCP_OWNER_TOKEN is unset)
 sudo -iu claudehost
 cd /opt/central-claude
 set -a; . /etc/central-claude/central-claude.env; set +a
-node apps/server/dist/cli.js pairing-code --ttl 300
+node apps/server/dist/cli.js account create admin --role admin --display-name "Server Owner" \
+  --password '<at least 10 characters>'
+# List accounts (never prints password hashes):
+node apps/server/dist/cli.js account list
 ```
 
-On the client (macOS/Windows):
+On the client (macOS/Windows), sign the agent in with that account (or create a separate user
+account for each person from the admin website):
 
 ```bash
 # Install dependencies/build once, or use a packaged build of apps/local-agent
 node apps/local-agent/dist/cli.js run &          # or run as a background service
-node apps/local-agent/dist/cli.js pair --vps https://your.domain.example --code <CODE> --name "My Mac"
+node apps/local-agent/dist/cli.js login --vps https://your.domain.example --username admin --password '<password>' --name "My Mac"
 node apps/local-agent/dist/cli.js workspaces add "/path/to/project" --name "Project"
 node apps/local-agent/dist/cli.js status
 ```
 
+For the VS Code flow, open the Central Claude view and use the built-in **Sign in** card (server
+URL, username, password, optional device name). The password is sent once to the local agent and
+never stored client-side; only the revocable device credential is kept.
+
+Pairing codes remain available as a fallback (legacy devices created this way have no account
+owner and show up separately from account usage):
+
+```bash
+# On the VPS
+node apps/server/dist/cli.js pairing-code --ttl 300
+# On the client
+node apps/local-agent/dist/cli.js pair --vps https://your.domain.example --code <CODE> --name "My Mac"
+```
+
 Pairing codes are single-use and expire (default 5 min, max 10 min). Use `--vps http://127.0.0.1:3000`
-only for local development; remote URLs must be HTTPS.
+only for local development; remote URLs must be HTTPS unless you deliberately enable
+`CCP_ALLOW_INSECURE_HTTP=true` on the agent for a direct-IP setup (section 8.1).
 
 Then install the VS Code extension (development build: open `apps/vscode-extension` in VS Code
-and press F5, or package with `vsce package`). Open the Central Claude activity bar view, create a
-session, send a prompt, and confirm MCP tool calls appear in the transcript.
+and press F5, or package with `vsce package`). Open the Central Claude activity bar view, sign in
+or pair, register a folder, create a session, send a prompt, and confirm MCP tool calls appear in
+the transcript. Open `/admin` to confirm the account, device, session and token usage appear
+(usage may be marked "estimated" when the mock runner or CLI emits no usage fields).
 
 ## 10. Client installation notes
 
@@ -228,8 +282,13 @@ cd /opt/central-claude && sudo -u claudehost corepack pnpm install --frozen-lock
 sudo systemctl start central-claude-gateway
 ```
 
-- SQLite migrations run automatically at gateway start (schema versioning in `db.ts`).
+- SQLite migrations run automatically and additively at gateway start (existing v1.0 databases
+  get `devices.user_id` plus `accounts`, `account_sessions`, `usage_events`; no data is dropped).
+  Back up `metadata.sqlite` before upgrading anyway.
 - Running Claude sessions stop on restart; use Resume in VS Code.
+- After upgrading from v1.0, open `/admin` to create the first admin account (or use
+  `central-server account create ... --role admin`); existing paired devices keep working and
+  appear as unowned devices (`userId: null`).
 - Re-run `verify-claude-cli.sh` whenever the Claude CLI is upgraded.
 - Client upgrades: rebuild/redeploy the agent and VSIX. Protocol version is `1`; a breaking wire
   change bumps it and requires updating both sides.
@@ -245,18 +304,26 @@ Back up (as `claudehost` or root with the service stopped, or use SQLite online 
 - **Do not** back up `/var/lib/central-claude/sessions/<id>` runtime dirs (transient, contain
   bridge tokens) or the gateway IPC socket.
 
-Backups contain device credential **hashes**, audit history and plaintext transcripts. Encrypt
-them and restrict access.
+Backups contain device credential **hashes**, scrypt password hashes, admin web session hashes
+(12 h TTL), usage events, audit history and plaintext transcripts. Encrypt them and restrict
+access.
 
 Restore: stop the service, place `metadata.sqlite` (and optionally logs) into a fresh
 `/var/lib/central-claude` owned by `claudehost` with mode 700, restore the env file, start the
-service. Paired devices keep working (same credential hashes); revoked devices stay revoked. If
-the DB is lost, all devices must be re-paired.
+service. Paired/signed-in devices keep working (same credential hashes); revoked devices stay
+revoked; accounts and password hashes are preserved. Admin website sessions may still be valid
+until their original expiry; reset an admin password if a backup leaks. If the DB is lost, all
+devices must sign in or pair again and accounts must be recreated.
 
 ## 13. Uninstall / rotate
 
-- Revoke a device before retiring a computer: `central-server devices revoke <deviceId>` or the
-  admin API; the agent wipes its stored credential on `device.revoked`.
+- Revoke a device before retiring a computer: `central-server devices revoke <deviceId>`, the
+  admin website, or the owner admin API; the agent wipes its stored credential on
+  `device.revoked`. Disable an account in the admin website (or `central-server account` is
+  create/list/password only; use the website for disable/enable) to revoke all its devices and
+  sign it out everywhere.
 - `central-server devices rotate <deviceId>` prints a new credential once and invalidates the old
   hash; re-pair or re-provision the client out of band.
 - To rotate the owner token, change `CCP_OWNER_TOKEN` in the env file and restart the service.
+  Website admin sessions and account logins are unaffected; first-admin setup is only shown while
+  no accounts exist.

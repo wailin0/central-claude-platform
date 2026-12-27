@@ -74,8 +74,11 @@ description, not legal advice.
 
 ### 4.2 Device credentials
 
-- 256-bit random token returned once by `/api/pair`; only its SHA-256 hash is stored on the VPS.
-  Hash comparison is constant-time.
+- 256-bit random token returned once by `/api/pair` or `/api/auth/login`; only its SHA-256 hash is
+  stored on the VPS. Hash comparison is constant-time.
+- Devices created by account login carry `devices.user_id`; each WebSocket upgrade and request
+  re-checks that the owning account exists and is not disabled, so disabling an account blocks its
+  devices immediately in addition to revoking them.
 - The local agent stores the raw token in the OS credential store: macOS Keychain (`security` CLI,
   generic password per device ID, passed via stdin) or Windows DPAPI (`ProtectedData`,
   `CurrentUser` scope) depending on `CCP_CREDENTIAL_STORE` (`auto` default, `file` fallback for
@@ -130,6 +133,48 @@ description, not legal advice.
   request types (for example `shell.exec`) are rejected with `INVALID_REQUEST`.
 - Approval decisions are accepted only for an approval ID that exists and has not already been
   decided.
+- `/api/login` forwards credentials once to the gateway over the configured server URL and never
+  writes the password to disk, logs or `agent.json`. `/api/logout` deletes the stored device
+  credential and clears the persisted identity.
+
+### 4.6 Accounts and the admin website
+
+- **Passwords:** stored only as salted scrypt hashes (`scrypt$N$r$p$salt$hash`, N=16384, r=8, p=1,
+  16-byte random salt, 64-byte key) using Node's `crypto.scryptSync`; verification uses
+  `crypto.timingSafeEqual`. Unknown usernames are verified against a fixed dummy hash so response
+  timing does not trivially reveal account existence. Passwords must be 10–200 characters and are
+  never logged, audited or returned by any API.
+- **Usernames:** trimmed, lower-cased and restricted to `^[a-z0-9][a-z0-9._-]{2,31}$`; unique.
+- **Device login (`POST /api/auth/login`):** only active accounts succeed; returns a normal device
+  credential bound to the account. Rate limited per client IP with the shared login limiter
+  (`CCP_LOGIN_RATE_LIMIT` / `CCP_LOGIN_RATE_WINDOW_MS`, default 10 per 5 minutes). Denied attempts
+  are audited without the password.
+- **Admin website sessions:** random 256-bit token (`ccp_sess_…`), only SHA-256 hash stored in
+  `account_sessions` (12 h TTL); cookie `ccp_admin_session` with `HttpOnly; SameSite=Strict;
+Path=/admin`, plus `Secure` when the request is HTTPS (direct TLS or `CCP_TRUST_PROXY=1` with
+  `X-Forwarded-Proto: https`). Expired sessions and sessions of disabled/non-admin accounts are
+  rejected and deleted. Only `admin`-role accounts can sign in or call `/admin/api/*` (except
+  status/setup/login/logout).
+- **CSRF:** session cookie is `SameSite=Strict` and non-GET requests carrying an `Origin` header
+  must match the request `Host` and scheme (`403 FORBIDDEN_ORIGIN` otherwise). All API responses
+  are `Cache-Control: no-store`; the SPA uses DOM-only rendering (`textContent`, no `innerHTML`)
+  under a strict `default-src 'none'` CSP with self-hosted script/style only.
+- **First-admin setup:** `POST /admin/api/setup` works only while zero accounts exist. When
+  `CCP_OWNER_TOKEN` is set, the request must include it as `setupToken` (constant-time compare).
+  When it is unset, setup is allowed only for a direct loopback request without forwarding
+  headers, so requests relayed by Nginx never qualify. Bootstrap is also possible locally with
+  `central-server account create <name> --role admin`.
+- **Account lifecycle:** disabling an account requires an admin and cannot target yourself or the
+  last active admin. It deletes the account's admin web sessions and revokes every device owned by
+  the account (which stops their sessions and closes their WebSockets). Enabling does not
+  un-revoke devices; the user signs in again on a new device. Password resets sign out all web
+  sessions for that account.
+- **Direct-IP access:** setting `CCP_HOST=0.0.0.0` and using `http://<server-ip>:3000/admin`
+  exposes passwords, cookies and admin data in plain HTTP. Restrict it with firewall allowlists,
+  prefer the bundled Nginx TLS vhost or an SSH tunnel, and do not leave it open to the internet.
+- **Workspace continuity:** when the same account signs in again and gets a new device identity,
+  a `workspace.register` for an existing workspace ID owned by another device of the same account
+  transfers ownership to the new device instead of returning `WORKSPACE_CONFLICT`.
 
 ## 5. Session isolation and authorisation
 
@@ -244,7 +289,10 @@ workspace's allowlist that you trust.
 - **Transport:** WSS through Nginx TLS termination; the agent refuses non-loopback `http://` URLs
   and validates the URL (no embedded credentials, query or fragment). Certificate verification
   uses Node's default trust store. `CCP_AGENT_TLS_INSECURE` exists only for development with
-  self-signed certs and must not be used in production.
+  self-signed certs and must not be used in production. `CCP_ALLOW_INSECURE_HTTP=true` on the
+  local agent permits `http://` server URLs such as `http://<server-ip>:3000`; it is intended only
+  for direct-IP admin-site testing on trusted networks and sends credentials and traffic
+  unencrypted.
 - **Heartbeats:** agent heartbeat every 25 s by default; after 3 missed heartbeats the gateway
   closes the connection (code 4004) and rejects pending requests with `DEVICE_DISCONNECTED`.
   Timed-out agent requests trigger `agent.cancel` (correlation ID = request ID).
@@ -286,7 +334,11 @@ the mock runner, the MCP bridge, IPC, agent and gateway. Before production use, 
 4. Confirm stream-json input/output event shapes are parsed as expected (assistant text,
    `tool_use`, `tool_result`, `result`). Unknown lines are ignored safely but would reduce
    visibility.
-5. Pin the verified CLI version and re-run these checks on every CLI upgrade.
+5. Confirm usage reporting: run one prompt and check the admin website's recent usage event. If
+   it shows `claude-result` or `claude-assistant`, compare token counts and `total_cost_usd` with
+   the CLI output; if it shows `estimated`, the CLI build did not expose `usage` on the parsed
+   events and token figures are rough approximations (cost is left blank).
+6. Pin the verified CLI version and re-run these checks on every CLI upgrade.
 
 ## 10. Logging, redaction, retention and audit
 
@@ -300,10 +352,15 @@ the mock runner, the MCP bridge, IPC, agent and gateway. Before production use, 
 - Gateway/session logs go to stdout/journald; agent logs go to stdout and `<agentHome>/agent.log`
   (rotated at 5 MiB to `.1`).
 - Audit events in SQLite capture pairing code creation/consumption (including denied attempts),
-  device connect/disconnect/hello errors, workspace registration, session lifecycle, MCP tool
-  outcomes (allowed/denied/failed with duration and error code), session prompts and retention
-  purges. Audit retention default 90 days, transcripts 30 days
-  (`CCP_TRANSCRIPT_RETENTION_DAYS`, `CCP_AUDIT_RETENTION_DAYS`).
+  device connect/disconnect/hello errors, account setup/login/create/disable/enable/password
+  reset/logout, admin website login/logout/device revoke, workspace registration, session
+  lifecycle, MCP tool outcomes (allowed/denied/failed with duration and error code), session
+  prompts and retention purges. Audit retention default 90 days, transcripts 30 days
+  (`CCP_TRANSCRIPT_RETENTION_DAYS`, `CCP_AUDIT_RETENTION_DAYS`). Expired admin web sessions and
+  usage events older than the audit retention window are purged by the same retention sweep.
+- Usage events store only token counts, model name, cost and IDs — never prompt or response text.
+  Prompt/response text still exists in session transcripts/logs subject to the transcript
+  retention window.
 - Retention never deletes logs of sessions with a live runtime. Logs of expired sessions are
   removed while the session metadata row is kept (marked stopped) for audit continuity.
 
@@ -316,8 +373,17 @@ the mock runner, the MCP bridge, IPC, agent and gateway. Before production use, 
   directory permissions).
 - No e2e VS Code UI automation or Windows-host test run in this environment; verify both platforms.
 - The Nginx config does not include a sample certificate; use certbot/your CA and review before
-  exposing. Admin API is blocked externally by Nginx; do not remove that block without adding
+  exposing. The owner API (`/api/admin/`) is blocked externally by Nginx; the admin website
+  (`/admin`) is exposed with TLS and relies on account login, so keep `CCP_OWNER_TOKEN` set to
+  require it for first-admin setup. Do not remove the `/api/admin/` block without adding
   network-layer protection.
 - Denial-of-service: pairing is rate limited and messages bounded, but a paired device can still
   open many sessions until host resources are exhausted. Size the VPS and monitor. Per-device
   session caps could be added in `SessionManager.createSession`.
+- Account brute-force protection is an in-memory per-IP window limiter (plus Nginx `limit_req`
+  for the login endpoint); there is no account lockout, MFA, email verification or password
+  recovery flow. Admins reset passwords through the admin site/CLI.
+- Usage figures are only as accurate as Claude CLI stream-json `usage`/`total_cost_usd` fields
+  (unverified against a live CLI here); imported/estimate turns are flagged `estimated` and have
+  no cost. Prompt-level attribution is per completed turn, not per tool call.
+- The admin website over direct-IP HTTP is unencrypted; use TLS or an SSH tunnel in production.

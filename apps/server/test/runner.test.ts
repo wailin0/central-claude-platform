@@ -4,6 +4,7 @@ import {
   MockClaudeRunner,
   buildClaudeChildEnv,
   buildClaudeCliArgs,
+  extractStreamUsage,
   normalizeClaudeStreamLine,
 } from "../src/sessions/runner.js";
 
@@ -143,6 +144,100 @@ describe("normalizeClaudeStreamLine", () => {
     expect(normalizeClaudeStreamLine("not json")).toBeNull();
     expect(normalizeClaudeStreamLine("null")).toBeNull();
     expect(normalizeClaudeStreamLine(JSON.stringify({ type: "mystery" }))).toBeNull();
+  });
+});
+
+describe("stream usage extraction", () => {
+  it("extracts snake_case and camelCase counters, defaulting missing ones to zero", () => {
+    expect(
+      extractStreamUsage({
+        input_tokens: 10,
+        output_tokens: 20,
+        cache_creation_input_tokens: 3,
+        cache_read_input_tokens: 4,
+      }),
+    ).toEqual({
+      inputTokens: 10,
+      outputTokens: 20,
+      cacheCreationInputTokens: 3,
+      cacheReadInputTokens: 4,
+    });
+    expect(extractStreamUsage({ inputTokens: 5, outputTokens: 6 })).toEqual({
+      inputTokens: 5,
+      outputTokens: 6,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 0,
+    });
+  });
+
+  it("returns null for missing, malformed or counter-free usage objects", () => {
+    expect(extractStreamUsage(undefined)).toBeNull();
+    expect(extractStreamUsage(null)).toBeNull();
+    expect(extractStreamUsage([])).toBeNull();
+    expect(extractStreamUsage({})).toBeNull();
+    expect(extractStreamUsage({ input_tokens: -1, output_tokens: "ten" })).toBeNull();
+    expect(extractStreamUsage({ input_tokens: Number.NaN })).toBeNull();
+  });
+
+  it("keeps usage and model on assistant and result events, and omits absent usage", () => {
+    const assistant = normalizeClaudeStreamLine(
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          model: "claude-sonnet-4-5",
+          content: [{ type: "text", text: "Hi" }],
+          usage: { input_tokens: 12, output_tokens: 3, cache_read_input_tokens: 7 },
+        },
+      }),
+    );
+    expect(assistant).toMatchObject({
+      type: "assistant",
+      text: "Hi",
+      model: "claude-sonnet-4-5",
+      usage: {
+        inputTokens: 12,
+        outputTokens: 3,
+        cacheCreationInputTokens: 0,
+        cacheReadInputTokens: 7,
+      },
+    });
+
+    const result = normalizeClaudeStreamLine(
+      JSON.stringify({
+        type: "result",
+        subtype: "success",
+        model: "claude-sonnet-4-5",
+        total_cost_usd: 0.0123,
+        usage: {
+          input_tokens: 100,
+          output_tokens: 50,
+          cache_creation_input_tokens: 10,
+          cache_read_input_tokens: 20,
+        },
+      }),
+    );
+    expect(result).toMatchObject({
+      type: "result",
+      model: "claude-sonnet-4-5",
+      totalCostUsd: 0.0123,
+      usage: {
+        inputTokens: 100,
+        outputTokens: 50,
+        cacheCreationInputTokens: 10,
+        cacheReadInputTokens: 20,
+      },
+    });
+
+    const withoutUsage = normalizeClaudeStreamLine(
+      JSON.stringify({
+        type: "result",
+        subtype: "success",
+        result: "done",
+        usage: { bogus: true },
+      }),
+    ) as Record<string, unknown>;
+    expect(withoutUsage).not.toHaveProperty("usage");
+    expect(withoutUsage).not.toHaveProperty("model");
   });
 });
 

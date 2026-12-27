@@ -12,6 +12,9 @@ function usage(): string {
 Commands:
   run [--port <n>]                          Start the local agent (IPC + outbound WSS connection)
   status [--json]                           Show pairing and connection status
+  login --vps <url> --username <user> [--password <pw>] [--name <n>]
+                                            Sign in with a server account (or set CCP_ACCOUNT_PASSWORD)
+  logout                                    Forget this device's credential on this computer
   pair --vps <url> --code <code> [--name <n>]  Pair this computer using a single-use code
   connect                                   Connect the running agent to the VPS
   disconnect                                Disconnect the running agent from the VPS
@@ -125,7 +128,7 @@ export async function runCli(
     );
     if (!snap.paired) {
       console.log(
-        "Pair this device: central-agent pair --vps https://your-vps --code <pairing-code>",
+        "Sign in: central-agent login --vps https://your-vps --username <user>   (or pair: central-agent pair --vps <url> --code <pairing-code>)",
       );
     }
     let closing = false;
@@ -166,11 +169,49 @@ export async function runCli(
   }
 
   if (command === "login") {
-    console.log("Claude account login happens only on the VPS (see docs/DEPLOYMENT.md).");
-    console.log(
-      "To pair this computer with the VPS use: central-agent pair --vps <url> --code <code>",
-    );
-    return 0;
+    const vpsUrl = flag(argv, "--vps");
+    const username = flag(argv, "--username");
+    const password = flag(argv, "--password") ?? env.CCP_ACCOUNT_PASSWORD;
+    const name = flag(argv, "--name");
+    if (!vpsUrl || !username || !password) {
+      console.error(
+        "Usage: central-agent login --vps <url> --username <user> [--password <pw>] [--name <name>]\n" +
+          "       (or set CCP_ACCOUNT_PASSWORD instead of --password)",
+      );
+      return 2;
+    }
+    const agent = new LocalAgent({ env, logger: silentLogger });
+    try {
+      const result = await agent.login({ vpsUrl, username, password, displayName: name });
+      const label = result.account
+        ? `${result.account.displayName} (@${result.account.username})`
+        : username;
+      console.log(`Signed in as ${label} on device ${result.deviceId} (${result.deviceName}).`);
+      console.log(`VPS: ${result.serverUrl}`);
+      console.log("Start the agent with: central-agent run");
+      return 0;
+    } catch (err) {
+      console.error(`Sign-in failed: ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    } finally {
+      await agent.stop();
+    }
+  }
+
+  if (command === "logout") {
+    const viaIpc = await ipcCall(env, "POST", "/api/logout", {});
+    if (viaIpc && viaIpc.status === 200) {
+      console.log("Signed out. The stored device credential was deleted.");
+      return 0;
+    }
+    const agent = new LocalAgent({ env, logger: silentLogger });
+    try {
+      await agent.logout();
+      console.log("Signed out. The stored device credential was deleted.");
+      return 0;
+    } finally {
+      await agent.stop();
+    }
   }
 
   if (command === "status") {
@@ -181,7 +222,11 @@ export async function runCli(
         console.log(JSON.stringify(data, null, 2));
       } else {
         const conn = (data.connection ?? {}) as Record<string, unknown>;
+        const account = data.account as { displayName?: string; username?: string } | null;
         console.log(`Paired:      ${data.paired ? "yes" : "no"}`);
+        console.log(
+          `Account:     ${account ? `${account.displayName ?? account.username} (@${account.username})` : account === null ? "none (pairing-code device)" : "-"}`,
+        );
         console.log(`Device:      ${data.deviceName ?? "-"} (${data.deviceId ?? "unpaired"})`);
         console.log(`VPS:         ${data.vpsUrl ?? "-"}`);
         console.log(

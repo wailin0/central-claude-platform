@@ -11,6 +11,13 @@ export type AgentConnectionStatus = {
   connectedAt: string | null;
 };
 
+export type AgentAccount = {
+  id: string;
+  username: string;
+  displayName: string;
+  role: "admin" | "user";
+};
+
 export type AgentSnapshot = {
   paired: boolean;
   connected: boolean;
@@ -20,6 +27,8 @@ export type AgentSnapshot = {
   platform: string;
   vpsUrl: string | null;
   agentVersion: string;
+  /** Server account this device is signed in with; null for legacy pairing-code devices. */
+  account: AgentAccount | null;
   pendingApprovals: number;
   approvals: Array<Record<string, unknown>>;
   workspaces: Array<Record<string, unknown>>;
@@ -175,6 +184,26 @@ export class AgentClient {
       code,
       ...(displayName ? { displayName } : {}),
     });
+  }
+
+  /** Signs the local agent in with a server account (username + password). */
+  async login(
+    vpsUrl: string,
+    username: string,
+    password: string,
+    displayName?: string,
+  ): Promise<void> {
+    await this.unwrap("POST", "/api/login", {
+      vpsUrl,
+      username,
+      password,
+      ...(displayName ? { displayName } : {}),
+    });
+  }
+
+  /** Signs the local agent out locally and deletes the stored device credential. */
+  async logout(): Promise<void> {
+    await this.unwrap("POST", "/api/logout", {});
   }
 
   async connect(): Promise<void> {

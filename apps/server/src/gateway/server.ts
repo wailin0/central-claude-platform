@@ -34,6 +34,7 @@ import {
 import { loadServerConfig, type ServerConfig } from "../config.js";
 import { MetadataStore } from "../db.js";
 import { GatewayError, toOperationError } from "../errors.js";
+import { createAccountRoutes } from "./account-routes.js";
 import { ConnectionRegistry, type DeviceConnection } from "./registry.js";
 import { SessionManager, type SessionTransport } from "../sessions/manager.js";
 import type { RunnerFactory } from "../sessions/runner.js";
@@ -192,6 +193,21 @@ export async function createGateway(
     config.rateLimit.pairingWindowMs,
     () => clock().getTime(),
   );
+  const loginLimiter = new WindowRateLimiter(
+    config.rateLimit.loginMaxPerWindow ?? 10,
+    config.rateLimit.loginWindowMs ?? 300_000,
+    () => clock().getTime(),
+  );
+
+  function deviceAccountBlocked(device: Device): boolean {
+    if (!device.userId) return false;
+    const account = store.getAccountById(device.userId);
+    return !account || Boolean(account.disabledAt);
+  }
+
+  function isDeviceUsable(device: Device): boolean {
+    return !device.revokedAt && !deviceAccountBlocked(device);
+  }
 
   function recordAudit(input: AuditInput): void {
     try {
@@ -230,6 +246,12 @@ export async function createGateway(
     await sessions.stopAllForDevice(deviceId, reason);
   }
 
+  async function revokeDeviceRow(deviceId: string, reason: string): Promise<boolean> {
+    const changed = store.revokeDevice(deviceId, nowIso());
+    await handleRevokedDevice(deviceId, reason);
+    return changed;
+  }
+
   const registry: ConnectionRegistry = new ConnectionRegistry({
     logger: logger.child({ component: "registry" }),
     maxPendingPerDevice: config.limits.maxPendingPerDevice,
@@ -237,6 +259,7 @@ export async function createGateway(
       const device = store.getDevice(deviceId);
       if (!device) return { ok: false, reason: "missing" };
       if (device.revokedAt) return { ok: false, reason: "revoked" };
+      if (deviceAccountBlocked(device)) return { ok: false, reason: "account_disabled" };
       return { ok: true };
     },
     onRevokedDetected(deviceId: string) {
@@ -266,6 +289,27 @@ export async function createGateway(
     transport,
     logger: logger.child({ component: "sessions" }),
     runnerFactory: extra.runnerFactory,
+  });
+
+  const accountRoutes = createAccountRoutes({
+    config,
+    store,
+    logger: logger.child({ component: "accounts" }),
+    now: () => clock(),
+    recordAudit,
+    getClientIp,
+    allowLoginAttempt: (ip) => loginLimiter.allow(ip),
+    // First-admin setup without a token is only for local operators talking to
+    // the gateway directly. Requests relayed by a local reverse proxy carry
+    // forwarding headers and must not count as loopback (configure
+    // CCP_OWNER_TOKEN when exposing the admin site through Nginx).
+    isLoopback: (req) =>
+      isLoopbackAddress(req.socket.remoteAddress) &&
+      req.headers["x-forwarded-for"] === undefined &&
+      req.headers["x-real-ip"] === undefined &&
+      req.headers.forwarded === undefined,
+    isDeviceConnected: (deviceId) => registry.isReady(deviceId),
+    revokeDevice: (deviceId, reason) => revokeDeviceRow(deviceId, reason),
   });
 
   // ----- HTTP -----------------------------------------------------------------
@@ -401,6 +445,10 @@ export async function createGateway(
       return;
     }
 
+    if (await accountRoutes.handle(req, res, url, method)) {
+      return;
+    }
+
     if (pathname.startsWith("/api/admin/")) {
       requireOwner(req);
 
@@ -451,6 +499,8 @@ export async function createGateway(
           lastSeenAt: d.lastSeenAt,
           revokedAt: d.revokedAt,
           agentVersion: d.agentVersion ?? null,
+          userId: d.userId ?? null,
+          username: d.userId ? (store.getAccountById(d.userId)?.username ?? null) : null,
           connected: registry.isReady(d.id),
         }));
         sendJson(res, 200, { devices });
@@ -563,7 +613,7 @@ export async function createGateway(
     const device = store.getDevice(deviceId);
     if (
       !device ||
-      device.revokedAt ||
+      !isDeviceUsable(device) ||
       !timingSafeEqualStrings(sha256Hex(token), device.credentialHash)
     ) {
       recordAudit({
@@ -573,7 +623,14 @@ export async function createGateway(
         resourceType: "device",
         resourceId: deviceId.slice(0, 64),
         outcome: "denied",
-        details: { reason: "invalid_credentials" },
+        details: {
+          reason:
+            device && device.revokedAt
+              ? "revoked"
+              : device && deviceAccountBlocked(device)
+                ? "account_disabled"
+                : "invalid_credentials",
+        },
       });
       socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
       socket.destroy();
@@ -727,8 +784,11 @@ export async function createGateway(
     }
 
     const freshDevice = store.getDevice(conn.deviceId);
-    if (!freshDevice || freshDevice.revokedAt) {
-      sendServer(conn, "device.revoked", { reason: "Device revoked" });
+    if (!freshDevice || !isDeviceUsable(freshDevice)) {
+      sendServer(conn, "device.revoked", {
+        reason:
+          freshDevice && deviceAccountBlocked(freshDevice) ? "Account disabled" : "Device revoked",
+      });
       await handleRevokedDevice(conn.deviceId, "Device revoked");
       return;
     }
@@ -806,22 +866,34 @@ export async function createGateway(
       }
       case "workspace.register": {
         const p = msg.payload;
-        const existing = store.getWorkspace(p.workspaceId);
+        let existing = store.getWorkspace(p.workspaceId);
+        let transferred = false;
         if (existing && existing.deviceId !== conn.deviceId) {
-          recordAudit({
-            actorType: "device",
-            actorId: conn.deviceId,
-            action: "workspace.register",
-            resourceType: "workspace",
-            resourceId: p.workspaceId,
-            outcome: "denied",
-            details: { reason: "owned_by_other_device" },
-          });
-          sendServer(conn, "server.error", {
-            code: "WORKSPACE_CONFLICT",
-            message: "Workspace ID belongs to another device",
-          });
-          return;
+          const previousOwner = store.getDevice(existing.deviceId);
+          const sameAccount = Boolean(
+            freshDevice.userId && previousOwner?.userId === freshDevice.userId,
+          );
+          if (!sameAccount) {
+            recordAudit({
+              actorType: "device",
+              actorId: conn.deviceId,
+              action: "workspace.register",
+              resourceType: "workspace",
+              resourceId: p.workspaceId,
+              outcome: "denied",
+              details: { reason: "owned_by_other_device" },
+            });
+            sendServer(conn, "server.error", {
+              code: "WORKSPACE_CONFLICT",
+              message: "Workspace ID belongs to another device",
+            });
+            return;
+          }
+          // The same account signed in on a fresh device identity (for example
+          // after signing out and back in): carry the registration over.
+          store.transferWorkspace(existing.id, existing.deviceId, conn.deviceId, nowIso());
+          existing = store.getWorkspace(p.workspaceId);
+          transferred = true;
         }
         const now = nowIso();
         store.registerWorkspace({
@@ -840,7 +912,7 @@ export async function createGateway(
           resourceType: "workspace",
           resourceId: p.workspaceId,
           outcome: "allowed",
-          details: { displayName: p.displayName },
+          details: { displayName: p.displayName, ...(transferred ? { transferred: true } : {}) },
         });
         sendServer(conn, "workspace.registered", { workspaceId: p.workspaceId, enabled: true });
         return;
@@ -1364,8 +1436,7 @@ export async function createGateway(
     async revokeDevice(deviceId: string, reason: string) {
       const device = store.getDevice(deviceId);
       if (!device) return false;
-      store.revokeDevice(deviceId, nowIso());
-      await handleRevokedDevice(deviceId, reason);
+      await revokeDeviceRow(deviceId, reason);
       return true;
     },
     runRetention() {

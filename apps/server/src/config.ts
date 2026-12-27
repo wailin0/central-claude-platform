@@ -18,6 +18,9 @@ export type ServerConfig = {
   rateLimit: {
     pairingMaxPerWindow: number;
     pairingWindowMs: number;
+    /** Account login attempts (device login + admin website login) per client IP. */
+    loginMaxPerWindow?: number;
+    loginWindowMs?: number;
   };
   limits: {
     maxMessageBytes: number;
@@ -104,6 +107,11 @@ export function loadServerConfig(
       pairingWindowMs:
         overrides.rateLimit?.pairingWindowMs ??
         intEnv(env, "CCP_PAIRING_RATE_WINDOW_MS", 300_000, 1000),
+      loginMaxPerWindow:
+        overrides.rateLimit?.loginMaxPerWindow ?? intEnv(env, "CCP_LOGIN_RATE_LIMIT", 10, 1),
+      loginWindowMs:
+        overrides.rateLimit?.loginWindowMs ??
+        intEnv(env, "CCP_LOGIN_RATE_WINDOW_MS", 300_000, 1000),
     },
     limits: {
       maxMessageBytes:

@@ -42,6 +42,49 @@ function truncate(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, max)}…[truncated]` : value;
 }
 
+export type TokenUsage = {
+  inputTokens: number;
+  outputTokens: number;
+  cacheCreationInputTokens: number;
+  cacheReadInputTokens: number;
+};
+
+function nonNegativeNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function pickNumber(obj: Record<string, unknown>, ...keys: string[]): number | null {
+  for (const key of keys) {
+    const n = nonNegativeNumber(obj[key]);
+    if (n !== null) return n;
+  }
+  return null;
+}
+
+/**
+ * Extracts Anthropic/Claude Code token usage from a stream-json `usage` object
+ * (snake_case as emitted by the CLI, or camelCase). Returns null when the object
+ * carries no recognised token counters, so callers can distinguish "not reported"
+ * from a real zero-usage turn.
+ */
+export function extractStreamUsage(raw: unknown): TokenUsage | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const input = pickNumber(obj, "input_tokens", "inputTokens");
+  const output = pickNumber(obj, "output_tokens", "outputTokens");
+  const cacheCreation = pickNumber(obj, "cache_creation_input_tokens", "cacheCreationInputTokens");
+  const cacheRead = pickNumber(obj, "cache_read_input_tokens", "cacheReadInputTokens");
+  if (input === null && output === null && cacheCreation === null && cacheRead === null) {
+    return null;
+  }
+  return {
+    inputTokens: input ?? 0,
+    outputTokens: output ?? 0,
+    cacheCreationInputTokens: cacheCreation ?? 0,
+    cacheReadInputTokens: cacheRead ?? 0,
+  };
+}
+
 /**
  * Normalise one line of Claude Code `--output-format stream-json` output into
  * the platform's session event shape. Unknown or malformed lines return null.
@@ -92,7 +135,15 @@ export function normalizeClaudeStreamLine(line: string): Record<string, unknown>
         });
       }
     }
-    return { type: "assistant", text: texts.join(""), toolCalls };
+    const usage = extractStreamUsage(message.usage);
+    const model = typeof message.model === "string" ? message.model : undefined;
+    return {
+      type: "assistant",
+      text: texts.join(""),
+      toolCalls,
+      ...(usage ? { usage } : {}),
+      ...(model ? { model } : {}),
+    };
   }
 
   if (type === "user") {
@@ -122,6 +173,8 @@ export function normalizeClaudeStreamLine(line: string): Record<string, unknown>
   }
 
   if (type === "result") {
+    const usage = extractStreamUsage(msg.usage);
+    const model = typeof msg.model === "string" ? msg.model : undefined;
     return {
       type: "result",
       subtype: typeof msg.subtype === "string" ? msg.subtype : undefined,
@@ -130,6 +183,8 @@ export function normalizeClaudeStreamLine(line: string): Record<string, unknown>
       durationMs: typeof msg.duration_ms === "number" ? msg.duration_ms : undefined,
       numTurns: typeof msg.num_turns === "number" ? msg.num_turns : undefined,
       totalCostUsd: typeof msg.total_cost_usd === "number" ? msg.total_cost_usd : undefined,
+      ...(usage ? { usage } : {}),
+      ...(model ? { model } : {}),
     };
   }
 

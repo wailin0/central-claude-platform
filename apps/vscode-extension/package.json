@@ -48,6 +48,16 @@
         "icon": "$(debug-disconnect)"
       },
       {
+        "command": "centralClaude.login",
+        "title": "Central Claude: Sign In to Account",
+        "icon": "$(account)"
+      },
+      {
+        "command": "centralClaude.logout",
+        "title": "Central Claude: Sign Out",
+        "icon": "$(sign-out)"
+      },
+      {
         "command": "centralClaude.pairDevice",
         "title": "Central Claude: Pair Device",
         "icon": "$(link)"

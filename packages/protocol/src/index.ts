@@ -446,6 +446,54 @@ export const pairingResponseSchema = z
   })
   .strict();
 
+// ---------------------------------------------------------------------------
+// Account / device-login API schemas
+// ---------------------------------------------------------------------------
+
+/** Usernames are stored lower-case: 3–32 chars of a–z, 0–9, dot, underscore, hyphen. */
+export const accountUsernameSchema = z
+  .string()
+  .trim()
+  .min(3)
+  .max(32)
+  .transform((value) => value.toLowerCase())
+  .pipe(z.string().regex(/^[a-z0-9][a-z0-9._-]{2,31}$/));
+
+export const accountPasswordSchema = z.string().min(10).max(200);
+
+export const accountRoleSchema = z.enum(["admin", "user"]);
+
+export const accountPublicSchema = z
+  .object({
+    id: idSchema,
+    username: accountUsernameSchema,
+    displayName: z.string().min(1).max(80),
+    role: accountRoleSchema,
+  })
+  .strict();
+
+export const accountLoginRequestSchema = z
+  .object({
+    username: z.string().min(1).max(64),
+    password: z.string().min(1).max(200),
+    displayName: z.string().min(1).max(80),
+    platform: platformSchema,
+    agentVersion: z.string().max(40).optional(),
+  })
+  .strict();
+
+export const accountLoginResponseSchema = z
+  .object({
+    deviceId: idSchema,
+    credential: z.string().min(20),
+    serverTime: timestampSchema,
+    account: accountPublicSchema,
+  })
+  .strict();
+
+export type AccountLoginRequest = z.infer<typeof accountLoginRequestSchema>;
+export type AccountLoginResponse = z.infer<typeof accountLoginResponseSchema>;
+
 export const ipcToolRequestSchema = z
   .object({
     tool: z.enum([

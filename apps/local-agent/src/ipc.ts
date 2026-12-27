@@ -16,6 +16,15 @@ const pairBodySchema = z
   })
   .strict();
 
+const loginBodySchema = z
+  .object({
+    vpsUrl: z.string().min(1).max(2000),
+    username: z.string().min(1).max(64),
+    password: z.string().min(1).max(200),
+    displayName: z.string().min(1).max(80).optional(),
+  })
+  .strict();
+
 const workspaceBodySchema = z
   .object({
     path: z.string().min(1).max(4096),
@@ -108,8 +117,19 @@ function parseJson(raw: Buffer): unknown {
 function statusForError(err: unknown): number {
   if (err instanceof AgentError) {
     if (err.code === "NOT_PAIRED" || err.code === "NOT_CONNECTED") return 503;
-    if (err.code === "CONTROL_TIMEOUT" || err.code === "PAIRING_UNREACHABLE") return 504;
-    if (err.code === "INVALID_PAIRING_CODE" || err.code === "UNAUTHORIZED") return 401;
+    if (
+      err.code === "CONTROL_TIMEOUT" ||
+      err.code === "PAIRING_UNREACHABLE" ||
+      err.code === "LOGIN_UNREACHABLE"
+    )
+      return 504;
+    if (
+      err.code === "INVALID_PAIRING_CODE" ||
+      err.code === "INVALID_CREDENTIALS" ||
+      err.code === "UNAUTHORIZED"
+    )
+      return 401;
+    if (err.code === "ACCOUNT_DISABLED") return 403;
     if (err.code === "RATE_LIMITED") return 429;
     if (err.code === "PAYLOAD_TOO_LARGE") return 413;
     if (err.code.endsWith("_NOT_FOUND")) return 404;
@@ -236,6 +256,22 @@ export class LocalIpcServer {
       const parsed = pairBodySchema.safeParse(parseJson(raw));
       if (!parsed.success) throw new AgentError("INVALID_REQUEST", "Invalid pairing request");
       const result = await agent.pair(parsed.data);
+      sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/login") {
+      const raw = await readBody(req, 32 * 1024);
+      const parsed = loginBodySchema.safeParse(parseJson(raw));
+      if (!parsed.success) throw new AgentError("INVALID_REQUEST", "Invalid login request");
+      const result = await agent.login(parsed.data);
+      sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/logout") {
+      req.resume();
+      const result = await agent.logout();
       sendJson(res, 200, { ok: true, ...result });
       return;
     }

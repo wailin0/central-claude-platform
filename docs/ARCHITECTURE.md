@@ -8,20 +8,23 @@ implementation in this repository.
 
 Goals:
 
-- One owner uses one centrally hosted Claude Code installation on a VPS from multiple personal
-  computers (macOS and Windows).
+- One owner administers one centrally hosted Claude Code installation on a VPS for several people
+  and their computers (macOS and Windows) using server accounts.
 - Source code stays on the client computers. No repository is cloned or permanently copied to the
   VPS, and the VPS never opens inbound connections to client machines.
 - Claude can only request local workspace operations through a session-scoped MCP bridge, with
   strict path confinement and explicit user approval for patches and tasks.
-- Per-session isolation of process, runtime directory, bridge credential, transcript and context.
-- Single-use, short-lived pairing codes; hashed device credentials on the VPS; immediate device
-  revocation; no automatic replay after reconnect.
+- Per-session isolation of process, runtime directory, bridge credential, transcript and context;
+  per-account attribution of devices, sessions and Claude token usage; an admin website for
+  managing accounts and reviewing usage.
+- Single-use, short-lived pairing codes; hashed device credentials and admin session tokens on the
+  VPS; immediate device revocation; no automatic replay after reconnect.
 - Structured logs and audit events that do not leak credentials.
 
-Non-goals (v1): multi-tenant hosting, sharing the owner's subscription with other people, a web
-UI, git push or remote repository management, arbitrary command execution, and per-session OS
-sandboxing.
+Non-goals (v1): multi-tenant isolation (accounts are an access/attribution boundary over one VPS
+and one Claude CLI login owned by the server owner; there is no per-account OS sandbox or separate
+Claude subscription), self-service signup or billing, git push or remote repository management,
+arbitrary command execution, and per-session OS sandboxing.
 
 ## 2. Component overview
 
@@ -29,14 +32,15 @@ sandboxing.
 Client computer (macOS / Windows)                         VPS (single owner)                 Anthropic
 ┌────────────────────────────────────────────┐   ┌────────────────────────────────┐   ┌────────────┐
 │ VS Code extension                          │   │ Gateway (central-server)       │   │ Claude API │
-│  - webview UI (DOM only, nonce CSP)        │   │  - HTTP admin + pairing API    │   │ (inference │
-│  - controller, commands, approval cards    │   │  - WSS /ws endpoint            │   │  + Claude  │
-│  - loopback HTTP + SSE to local agent      │   │  - local IPC socket (/ipc/tool)│   │  Code API) │
-│                                            │   │  - session manager             │   └─────▲──────┘
+│  - account sign-in card + pairing fallback │   │  - admin website /admin + API  │   │ (inference │
+│  - webview UI (DOM only, nonce CSP)        │   │  - accounts, device login API  │   │ + Claude  │
+│  - controller, commands, approval cards    │   │  - HTTP owner/pairing API      │   │  Code API) │
+│  - loopback HTTP + SSE to local agent      │   │  - WSS /ws endpoint            │   │            │
+│                                            │   │  - session manager + usage     │   └─────▲──────┘
 │ Local agent (central-agent)                │   │  - Claude CLI runner per session│        │ HTTPS
-│  - workspace registry (canonical paths)    │   │  - SQLite metadata + audit     │        │
-│  - path-confined FS read/list/search       │   │  - JSONL transcripts/logs      │        │
-│  - git status/diff                         │   │  - retention sweep             │        │
+│  - account login/sign-out, credential store│   │  - SQLite metadata + usage     │        │
+│  - workspace registry (canonical paths)    │   │  - JSONL transcripts/logs      │        │
+│  - path-confined FS read/list/search       │   │  - retention sweep             │        │
 │  - patch proposal / atomic apply           │◄──┼─► MCP bridge (child of Claude) │   Per-session Claude Code CLI
 │  - allowlisted task runner                 │WSS│    - stdio MCP server          │◄──►│ (own process, own cwd,
 │  - local approval prompts + timeout        │   │    - forwards tool calls over  │    │  own MCP config)
@@ -46,10 +50,12 @@ Client computer (macOS / Windows)                         VPS (single owner)    
 ```
 
 - **Local agent** (`apps/local-agent`) is the only component that touches client files. It
-  maintains a registry of local workspace folders and connects outbound to the gateway over WSS.
-- **Gateway** (`apps/server`) authenticates devices and owners, stores metadata, manages session
-  lifecycle, spawns one Claude CLI process per session, and routes MCP tool requests to the
-  owning device's agent.
+  maintains a registry of local workspace folders, signs in to a server account (exchanging the
+  password once for a stored, revocable device credential) and connects outbound to the gateway
+  over WSS.
+- **Gateway** (`apps/server`) authenticates devices, accounts and the owner, serves the admin
+  website, stores metadata and usage, manages session lifecycle, spawns one Claude CLI process per
+  session, and routes MCP tool requests to the owning device's agent.
 - **MCP bridge** (`apps/mcp-bridge`) is a stdio MCP server started by Claude CLI for each session.
   It exposes the nine workspace tools and forwards every call to the gateway over an authenticated
   local IPC channel. It never reads local files itself and never accepts workspace/device identity
@@ -64,19 +70,33 @@ Client computer (macOS / Windows)                         VPS (single owner)    
 
 ## 3. Data flow
 
-### 3.1 Pairing
+### 3.1 Account sign-in (preferred) or pairing
 
-1. Owner issues a single-use pairing code: `central-server pairing-code` (CLI writes only the
-   SHA-256 hash to SQLite) or `POST /api/admin/pairing-codes` with the owner bearer token. Default
-   TTL 5 minutes (configurable up to 10 minutes).
-2. Local agent `pair` (CLI or `POST /api/pair` on loopback IPC) sends `{code, displayName,
-platform, agentVersion}` to `POST /api/pair` on the gateway over HTTPS.
-3. Gateway rate-limits attempts per client IP, atomically consumes the code hash if it exists,
-   is unexpired and unused, creates a device row with a random 256-bit credential's SHA-256 hash,
-   writes audit events (never the raw code or credential) and returns `{deviceId, credential,
-serverTime}` once.
-4. Agent stores the credential in the OS credential store and connects to `wss://host/ws` with
+1. An admin creates accounts in the `/admin` website (or `central-server account create`). The
+   first admin is created by the website setup form (requires `CCP_OWNER_TOKEN` when configured,
+   otherwise direct loopback only) or the CLI.
+2. In VS Code the user enters server URL, username, password and an optional device name. The
+   extension calls the local agent's loopback `POST /api/login`; the agent posts them once to the
+   gateway `POST /api/auth/login` with its platform and version, and never persists the password.
+3. The gateway rate-limits attempts per client IP, checks the scrypt password hash and account
+   status, creates a device row owned by the account (`devices.user_id`) with a random 256-bit
+   credential's SHA-256 hash, updates `last_login_at`, writes audit events (never the password or
+   credential) and returns `{deviceId, credential, serverTime, account}` once.
+4. The agent stores the credential in the OS credential store, persists the public account
+   profile in `agent.json`, emits `login`/`snapshot` events and connects to `wss://host/ws` with
    `Authorization: Bearer <credential>` and `X-Device-Id: <deviceId>`.
+5. **Pairing fallback:** the owner can still issue a single-use pairing code
+   (`central-server pairing-code` or `POST /api/admin/pairing-codes` with the owner bearer token;
+   default TTL 5 minutes, max 10 minutes). The agent `pair` command or `POST /api/pair` sends
+   `{code, displayName, platform, agentVersion}` to `POST /api/pair`; the gateway consumes the
+   code hash atomically, creates an unowned device row (`user_id` NULL) and returns
+   `{deviceId, credential, serverTime}`. Legacy pairing-code devices remain supported but have no
+   account attribution for usage.
+6. **Signing out** (`POST /api/logout` on the agent, or VS Code "Sign out") disconnects, deletes
+   the stored device credential, clears identity/account state and persists the cleared state. The
+   server-side device row remains until revoked or signed in again; signing in again with the same
+   account and registering the same workspace transfers the workspace registration to the new
+   device ID.
 
 ### 3.2 Prompt and MCP tool call
 
@@ -110,19 +130,23 @@ serverTime}` once.
 
 ### 3.3 Where data exists
 
-| Data                                            | Location                                | Protection                                          |
-| ----------------------------------------------- | --------------------------------------- | --------------------------------------------------- |
-| Source repository                               | Client computer only                    | OS file permissions; never uploaded wholesale       |
-| File contents requested by Claude               | In memory on VPS + sent to Anthropic    | TLS in transit, process memory; not persisted raw   |
-| Prompt text                                     | VPS session log (JSONL) + Anthropic     | Data dir 0700, files 0600, retention 30 days        |
-| Normalised Claude events/tool calls             | VPS session log (JSONL)                 | Same as above                                       |
-| Device credential (raw)                         | Client OS credential store only         | Keychain / DPAPI / file (0600)                      |
-| Device credential hash                          | VPS SQLite                              | SHA-256 hash, compared in constant time             |
-| Pairing code (raw)                              | Shown once to owner                     | Only SHA-256 hash stored, short TTL, single use     |
-| Session MCP bridge token (raw)                  | Session dir `session-mcp.json` on VPS   | 0600 file, 0700 dir, lives only while session runs  |
-| Agent loopback IPC token                        | Agent home `ipc-token`, extension reads | 0600 file, 64 hex chars                             |
-| Owner admin token                               | `CCP_OWNER_TOKEN` env in service file   | 0640 root:claudehost; admin API not internet-facing |
-| Metadata (devices, workspaces, sessions, audit) | VPS SQLite `metadata.sqlite`            | Data dir 0700, WAL mode                             |
+| Data                                                      | Location                                | Protection                                              |
+| --------------------------------------------------------- | --------------------------------------- | ------------------------------------------------------- |
+| Source repository                                         | Client computer only                    | OS file permissions; never uploaded wholesale           |
+| File contents requested by Claude                         | In memory on VPS + sent to Anthropic    | TLS in transit, process memory; not persisted raw       |
+| Prompt text                                               | VPS session log (JSONL) + Anthropic     | Data dir 0700, files 0600, retention 30 days            |
+| Normalised Claude events/tool calls                       | VPS session log (JSONL)                 | Same as above                                           |
+| Device credential (raw)                                   | Client OS credential store only         | Keychain / DPAPI / file (0600)                          |
+| Device credential hash                                    | VPS SQLite                              | SHA-256 hash, compared in constant time                 |
+| Pairing code (raw)                                        | Shown once to owner                     | Only SHA-256 hash stored, short TTL, single use         |
+| Session MCP bridge token (raw)                            | Session dir `session-mcp.json` on VPS   | 0600 file, 0700 dir, lives only while session runs      |
+| Agent loopback IPC token                                  | Agent home `ipc-token`, extension reads | 0600 file, 64 hex chars                                 |
+| Owner admin token                                         | `CCP_OWNER_TOKEN` env in service file   | 0640 root:claudehost; `/api/admin/` not internet-facing |
+| Account password hash                                     | VPS SQLite `accounts.password_hash`     | scrypt hash + random salt, never returned by APIs       |
+| Admin website session token (raw)                         | Browser cookie `ccp_admin_session`      | HttpOnly, SameSite=Strict, Path=/admin, Secure on HTTPS |
+| Admin website session token (hash)                        | VPS SQLite `account_sessions`           | SHA-256, 12 h TTL, purged by retention                  |
+| Usage events (tokens, model, cost, IDs)                   | VPS SQLite `usage_events`               | No prompt/response text; retained with audit window     |
+| Metadata (accounts, devices, workspaces, sessions, audit) | VPS SQLite `metadata.sqlite`            | Data dir 0700, WAL mode                                 |
 
 **Important:** file contents, prompts and Claude's outputs transit the VPS and are processed by
 Anthropic's Claude API. "Local workspace" does not mean end-to-end encryption or confidential
@@ -132,19 +156,29 @@ computing. See [SECURITY.md](SECURITY.md).
 
 All IDs are UUID v4 unless noted; all timestamps are UTC ISO-8601 strings.
 
+- **Account**: `id`, `username` (lower-case, unique), `displayName`, `role` (`admin` | `user`),
+  `passwordHash` (scrypt), `createdAt`, `updatedAt`, `disabledAt`, `lastLoginAt`.
+- **AccountSession**: `tokenHash` (SHA-256 of the cookie token, PK), `accountId`, `createdAt`,
+  `expiresAt`, `lastSeenAt` (admin website sessions; 12 h TTL).
+- **UsageEvent**: `id`, `accountId` (nullable for unowned legacy devices), `deviceId`, `sessionId`,
+  `createdAt`, `model`, `inputTokens`, `outputTokens`, `cacheCreationTokens`, `cacheReadTokens`,
+  `costUsd` (nullable), `estimated` (boolean), `source` (`claude-result` | `claude-assistant` |
+  `estimated`). One row per completed Claude turn.
 - **Device**: `id`, `displayName`, `platform` (`macos` | `windows`), `createdAt`, `lastSeenAt`,
-  `revokedAt`, `credentialHash`, `agentVersion`.
+  `revokedAt`, `credentialHash`, `agentVersion`, `userId` (nullable; owning account).
 - **Workspace**: `id` (generated by the local agent), `deviceId`, `displayName`,
   `canonicalLocalPath` (real path on the client), `createdAt`, `lastSeenAt`, `enabled`. Unregistering
   sets `enabled = 0` and cancels pending requests for that workspace; it does not delete history.
 - **Session**: `id`, `deviceId`, `workspaceId`, `title`, `state`, `createdAt`, `updatedAt`,
   `processId`, `logPath`, `lastError`.
-- **Audit event**: `id`, `timestamp`, `actorType` (`owner` | `device` | `system`), `actorId`,
-  `action`, `resourceType`, `resourceId`, `outcome` (`allowed` | `denied` | `failed`), `details`.
-- **Local-only agent state** (`~/.central-claude-agent`): `state.json` (server URL, device ID,
-  device name), `ipc-token`, `credentials/<deviceId>.credential` (file store fallback),
-  `workspaces.json` (canonical path, display name, per-workspace task allowlist), `agent.log`.
-  Patch proposals and pending approvals live in memory only.
+- **Audit event**: `id`, `timestamp`, `actorType` (`owner` | `device` | `account` | `system`),
+  `actorId`, `action`, `resourceType`, `resourceId`, `outcome` (`allowed` | `denied` | `failed`),
+  `details`.
+- **Local-only agent state** (`~/.central-claude-agent`): `agent.json` (server URL, device ID,
+  device name, public account profile), `ipc-token`, `credentials/<deviceId>.credential` (file
+  store fallback), `workspaces.json` (canonical path, display name, per-workspace task allowlist),
+  `agent.log`. Patch proposals and pending approvals live in memory only. The account password is
+  never stored by the agent.
 
 ### 4.1 Session states
 
@@ -177,6 +211,10 @@ on reconnect; `session.history` is an explicit read.
 
 ## 5. Local agent internals
 
+- **Identity/login**: `pair()` and `login()` share identity adoption (persist server URL, device
+  ID, device name, optional public account profile to `agent.json`; store the device credential in
+  the OS credential store; reconnect). `logout()` and revocation handling (`device.revoked`) drop
+  the connection, delete the stored credential, clear identity/account state and emit `snapshot`.
 - **Workspace registry** (`workspace.ts`): canonicalises folders with `fs.realpath`, rejects
   non-directories, deduplicates by canonical path, persists `workspaces.json` in the agent home.
   Each workspace carries an allowlisted task list seeded from `DEFAULT_TASKS`: `git-status`,
@@ -227,11 +265,16 @@ on reconnect; `session.history` is an explicit read.
 
 ## 6. Gateway internals
 
-- **HTTP server**: public `GET /health`, `POST /api/pair`; owner-protected `/api/admin/*`
-  (pairing codes, devices, revoke, audit, retention run, sessions); WebSocket upgrade at `/ws`.
-  Request bodies are size-limited; JSON parsing errors map to `INVALID_JSON`.
+- **HTTP server**: public `GET /health`, `POST /api/pair`, `POST /api/auth/login`; the admin
+  website at `/admin` (+ `/admin/api/*` JSON endpoints; see [PROTOCOL.md](PROTOCOL.md) section
+  2.3); owner-protected
+  `/api/admin/*` (pairing codes, devices, revoke, audit, retention run, sessions); WebSocket
+  upgrade at `/ws`. Account/admin-site routing lives in `gateway/account-routes.ts` with static
+  SPA assets from `admin-web.ts` (no inline script/style, strict CSP). Request bodies are
+  size-limited; JSON parsing errors map to `INVALID_JSON`.
 - **WebSocket**: `ws` server with `maxPayload = CCP_MAX_MESSAGE_BYTES` (1 MiB default), no
-  compression. Upgrade requires a valid, non-revoked device credential. Before `device.hello` a
+  compression. Upgrade requires a valid, non-revoked device credential whose owning account (if
+  any) is active. Before `device.hello` a
   connection must identify itself within `HELLO_TIMEOUT_MS`; the hello platform must match the
   pairing record. Only one live WebSocket per device: the newest connection replaces the old one
   (close code 4001). This is why extension-facing control goes through the local agent rather than
@@ -246,18 +289,27 @@ on reconnect; `session.history` is an explicit read.
   `server.welcome`.
 - **Session manager** (`sessions/manager.ts`): session CRUD and state transitions, Claude runner
   factory (real CLI or mock), runtime directory/MCP config lifecycle, transcript/log append,
-  event/status broadcasts, and retention sweeps.
+  event/status broadcasts, per-turn usage capture (`usage_events` attributed via
+  `device.userId`, falling back to flagged estimates when the CLI omits usage), and retention
+  sweeps.
+- **Admin website** (`admin-web.ts` + `gateway/account-routes.ts`): self-contained vanilla SPA
+  (accounts list/create, disable/enable, password reset, device revoke, usage dashboard) and its
+  cookie-authenticated JSON API, plus `POST /api/auth/login` for device sign-in. Password hashing
+  and session-token helpers live in `auth.ts`; account/usage queries in `db.ts`.
 - **Runners** (`sessions/runner.ts`): `ClaudeCliRunner` spawns `CCP_CLAUDE_BIN` (default
   `claude`) with an allowlisted environment, parses stdout line-by-line as stream-json, logs
   stderr lines, and kills the whole process group on stop. `MockClaudeRunner` is selected with
   `CCP_CLAUDE_MOCK=1` and is used by the integration tests.
 - **Metadata store** (`db.ts`): `node:sqlite` `DatabaseSync`, WAL mode, foreign keys, tables
-  `devices`, `pairing_codes`, `workspaces`, `sessions`, `audit_events`. Migrations are applied at
-  open; tests may use `:memory:`.
+  `devices`, `pairing_codes`, `workspaces`, `sessions`, `audit_events`, `accounts`,
+  `account_sessions`, `usage_events`. Migrations are additive and idempotent at open (existing
+  v1.0 databases gain `devices.user_id` via `ALTER TABLE` plus the new tables); tests may use
+  `:memory:`.
 - **Retention**: periodic sweep (`CCP_RETENTION_SWEEP_MS`, default hourly) plus startup sweep:
   deletes transcript/log files for non-active sessions older than `CCP_TRANSCRIPT_RETENTION_DAYS`
-  (default 30), audit rows older than `CCP_AUDIT_RETENTION_DAYS` (default 90) and expired pairing
-  codes. `central-server retention run` performs the same sweep manually.
+  (default 30), audit rows and usage events older than `CCP_AUDIT_RETENTION_DAYS` (default 90),
+  expired pairing codes, and expired admin website sessions. `central-server retention run`
+  performs the same sweep manually.
 
 ## 7. MCP bridge and tools
 
@@ -281,11 +333,18 @@ the bridge before sending).
   no remote content. Tabs: Chat (session list, transcript, tool activity, approval cards with
   unified diff and Approve/Deny buttons, composer, stop/resume) and Workspaces (list, register,
   unregister).
-- Messages from the webview are validated in the extension host (`isWebviewMessage`): only a
-  fixed set of actions (`refresh`, `newSession`, `resumeSession`, `stopSession`, `selectSession`,
-  `selectWorkspace`, `prompt`, `decideApproval`, `registerWorkspace`, `unregisterWorkspace`,
-  `connect`, `disconnect`, `pair`, `openLogs`) are accepted; arbitrary filesystem/shell requests
-  are ignored.
+- When the device is not signed in, the view shows a **Sign in** card (server URL, username,
+  password, optional device name) with a "Pair with a one-time code" fallback. The header shows
+  the device name, connection badge, `Signed in as <display name> (@username)` for account
+  sessions, and Connect/Disconnect/Sign out (or Re-pair for legacy devices) actions. The password
+  lives only in webview memory, is cleared after a successful sign-in, and is sent only to the
+  local agent's loopback `/api/login`.
+- Messages from the webview are validated in the extension host (`handleWebviewMessage`): only a
+  fixed set of actions (`ready`, `refresh`, `connect`, `disconnect`, `login`, `logout`,
+  `pairDevice`, `registerWorkspace`, `unregisterWorkspace`, `selectWorkspace`, `newSession`,
+  `selectSession`, `resumeSession`, `stopSession`, `sendPrompt`, `decideApproval`,
+  `dismissMessage`) are accepted; fields are type/length checked and arbitrary
+  filesystem/shell requests are ignored.
 - The extension host talks to the local agent over loopback HTTP with the `x-agent-token` read
   from `<agentHome>/ipc-token`, subscribes to `/api/events` SSE, and mirrors snapshots into the
   webview. Admin commands (revoke device) prompt for the owner token in a modal password input and

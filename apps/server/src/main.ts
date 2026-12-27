@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { loadServerConfig } from "./config.js";
@@ -7,6 +8,7 @@ import {
   generateDeviceCredential,
   generatePairingCode,
   hashPairingCode,
+  hashPassword,
   sha256Hex,
 } from "./auth.js";
 
@@ -15,6 +17,11 @@ function usage(): string {
 
 Commands:
   serve [--port <n>] [--host <addr>]       Start the gateway (HTTP/WS/IPC)
+  account list                             List accounts
+  account create <username> [--display-name <name>] [--role admin|user]
+                 [--password <pw>]         Create an account (or set CCP_ACCOUNT_PASSWORD)
+  account password <username> [--password <pw>]
+                                           Set an account password
   pairing-code [--ttl <seconds>]           Create a single-use pairing code (default 300s, max 600s)
   devices list                             List paired devices
   devices revoke <deviceId>                Revoke a device credential
@@ -111,6 +118,89 @@ export async function runCli(argv: string[]): Promise<number> {
       );
       console.log(`Pairing code: ${code}`);
       console.log(`Expires at:   ${expiresAt} (single use)`);
+      return 0;
+    } finally {
+      store.close();
+    }
+  }
+
+  if (command === "account") {
+    const { store } = openStoreForCli();
+    try {
+      if (sub === "list") {
+        const accounts = store.listAccounts();
+        if (accounts.length === 0) console.log("No accounts.");
+        for (const a of accounts) {
+          console.log(
+            `${a.id}  @${a.username}  ${a.role}  ${a.disabledAt ? `disabled(${a.disabledAt})` : "active"}  display=${JSON.stringify(a.displayName)}  lastLogin=${a.lastLoginAt ?? "never"}`,
+          );
+        }
+        return 0;
+      }
+      const usernameRaw = sub === "password" ? rest.find((r) => !r.startsWith("--")) : sub;
+      const username = (usernameRaw ?? "").trim().toLowerCase();
+      if (!/^[a-z0-9][a-z0-9._-]{2,31}$/.test(username)) {
+        console.error(
+          "Usage: central-server account create <username> [--password <pw>] [--display-name <name>] [--role admin|user]\n" +
+            "       central-server account password <username> [--password <pw>]\n" +
+            "Username must be 3-32 chars: a-z, 0-9, dot, underscore, hyphen.",
+        );
+        return 2;
+      }
+      const password = flag(argv, "--password") ?? process.env.CCP_ACCOUNT_PASSWORD;
+      if (!password || password.length < 10 || password.length > 200) {
+        console.error(
+          "A password of 10-200 characters is required (--password or CCP_ACCOUNT_PASSWORD).",
+        );
+        return 2;
+      }
+      const now = new Date().toISOString();
+      if (sub === "password") {
+        const existing = store.getAccountByUsername(username);
+        if (!existing) {
+          console.error("Account not found");
+          return 1;
+        }
+        store.setAccountPasswordHash(existing.id, hashPassword(password), now);
+        store.deleteAccountSessionsForAccount(existing.id);
+        console.log(
+          `Password updated for @${existing.username}. Existing admin sessions were signed out.`,
+        );
+        return 0;
+      }
+      const existing = store.getAccountByUsername(username);
+      if (existing) {
+        console.error(`Account @${username} already exists.`);
+        return 1;
+      }
+      const role = flag(argv, "--role") === "admin" ? "admin" : "user";
+      const displayName = (flag(argv, "--display-name") ?? username).slice(0, 80);
+      if (displayName.length === 0) {
+        console.error("--display-name must not be empty");
+        return 2;
+      }
+      const account = store.createAccount({
+        id: crypto.randomUUID(),
+        username,
+        displayName,
+        role,
+        passwordHash: hashPassword(password),
+        createdAt: now,
+        updatedAt: now,
+      });
+      store.insertAudit(
+        {
+          actorType: "owner",
+          actorId: "owner",
+          action: "account.create",
+          resourceType: "account",
+          resourceId: account.id,
+          outcome: "allowed",
+          details: { username: account.username, role: account.role, source: "cli" },
+        },
+        now,
+      );
+      console.log(`Account created: @${account.username} (${account.role}) id=${account.id}`);
       return 0;
     } finally {
       store.close();

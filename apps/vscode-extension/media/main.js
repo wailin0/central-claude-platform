@@ -7,6 +7,9 @@
   /** @type {any} */
   let state = null;
   let activeTab = "chat";
+  // Account sign-in form draft (kept across re-renders; password cleared after success).
+  const loginDraft = { vpsUrl: "", username: "", password: "", deviceName: "" };
+  let loginPending = false;
 
   // ---- tiny DOM helpers (no innerHTML anywhere) ---------------------------
   function el(tag, attrs, children) {
@@ -99,25 +102,36 @@
       badgeClass = "cc-badge cc-badge-muted";
     }
     const actions = [];
-    if (!snap.paired) {
-      actions.push(el("button", { class: "cc-btn cc-btn-primary", onclick: () => post({ type: "pairDevice" }) }, "Pair Device"));
-    } else if (snap.connected) {
-      actions.push(el("button", { class: "cc-btn", onclick: () => post({ type: "disconnect" }) }, "Disconnect"));
-    } else {
-      actions.push(el("button", { class: "cc-btn cc-btn-primary", onclick: () => post({ type: "connect" }) }, "Connect"));
-      actions.push(el("button", { class: "cc-btn", onclick: () => post({ type: "pairDevice" }) }, "Re-pair"));
+    if (snap.paired) {
+      if (snap.connected) {
+        actions.push(el("button", { class: "cc-btn", onclick: () => post({ type: "disconnect" }) }, "Disconnect"));
+      } else {
+        actions.push(el("button", { class: "cc-btn cc-btn-primary", onclick: () => post({ type: "connect" }) }, "Connect"));
+      }
+      if (snap.account) {
+        actions.push(el("button", { class: "cc-btn", title: "Forget this device's credential on this computer", onclick: () => post({ type: "logout" }) }, "Sign out"));
+      } else {
+        actions.push(el("button", { class: "cc-btn", onclick: () => post({ type: "pairDevice" }) }, "Re-pair"));
+      }
     }
     actions.push(el("button", { class: "cc-btn", title: "Refresh", onclick: () => post({ type: "refresh" }) }, "Refresh"));
+
+    const account = snap.account;
+    const subtitleParts = [];
+    if (!snap.paired) {
+      subtitleParts.push("Not signed in yet.");
+    } else {
+      if (account) subtitleParts.push(`Signed in as ${account.displayName} (@${account.username})`);
+      subtitleParts.push(`VPS: ${snap.vpsUrl || ""}`);
+      if (snap.deviceId) subtitleParts.push(`Device ${shortId(snap.deviceId)}`);
+    }
 
     return el("header", { class: "cc-header" }, [
       el("div", { class: "cc-header-row" }, [
         el("div", { class: "cc-title" }, snap.deviceName || "This computer"),
         el("span", { class: badgeClass, text: badgeText }),
       ]),
-      el("div", { class: "cc-subtitle" }, [
-        snap.paired ? `VPS: ${snap.vpsUrl || ""}` : "Not paired yet.",
-        snap.paired && snap.deviceId ? ` · Device ${shortId(snap.deviceId)}` : "",
-      ]),
+      el("div", { class: "cc-subtitle" }, subtitleParts.join(" · ")),
       conn.lastError && snap.paired && !snap.connected
         ? el("div", { class: "cc-subtitle cc-warn" }, `Last error: ${conn.lastError}`)
         : null,
@@ -143,6 +157,86 @@
       );
     }
     return parts;
+  }
+
+  function loginField(labelText, inputNode, hint) {
+    return el("div", { class: "cc-field" }, [
+      el("label", { class: "cc-field-label", text: labelText }),
+      inputNode,
+      hint ? el("div", { class: "cc-muted cc-small", text: hint }) : null,
+    ]);
+  }
+
+  function loginInput(id, type, value, placeholder, onInput, autocomplete) {
+    return el("input", {
+      id,
+      class: "cc-text-input",
+      type,
+      value: value || "",
+      placeholder: placeholder || "",
+      autocomplete: autocomplete || "off",
+      spellcheck: "false",
+      oninput: (e) => onInput(e.target.value),
+      onkeydown: (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          submitLogin();
+        }
+      },
+    });
+  }
+
+  function submitLogin() {
+    if (loginPending) return;
+    loginPending = true;
+    post({
+      type: "login",
+      vpsUrl: loginDraft.vpsUrl.trim(),
+      username: loginDraft.username.trim(),
+      password: loginDraft.password,
+      displayName: loginDraft.deviceName.trim(),
+    });
+    render();
+  }
+
+  function renderLogin() {
+    const snap = state && state.snapshot;
+    const suggestedUrl = loginDraft.vpsUrl || (snap && snap.vpsUrl) || "";
+    return el("section", { class: "cc-login" }, [
+      el("div", { class: "cc-card cc-login-card" }, [
+        el("h2", { class: "cc-login-title", text: "Sign in" }),
+        el("p", { class: "cc-muted cc-small", text: "Use the username and password created for you by your server admin. Claude runs on the server and reaches your local folder only through this computer's local agent; file contents Claude reads are sent to the server and onward to Anthropic's API for inference." }),
+        el("form", {
+          class: "cc-login-form",
+          onsubmit: (e) => {
+            e.preventDefault();
+            submitLogin();
+          },
+        }, [
+          loginField(
+            "Server URL",
+            loginInput("login-url", "url", suggestedUrl, "https://claude.example.com", (v) => { loginDraft.vpsUrl = v; }, "url"),
+          ),
+          loginField(
+            "Username",
+            loginInput("login-username", "text", loginDraft.username, "your username", (v) => { loginDraft.username = v; }, "username"),
+          ),
+          loginField(
+            "Password",
+            loginInput("login-password", "password", loginDraft.password, "your password", (v) => { loginDraft.password = v; }, "current-password"),
+          ),
+          loginField(
+            "Device name (optional)",
+            loginInput("login-device", "text", loginDraft.deviceName, (snap && snap.deviceName) || "This computer", (v) => { loginDraft.deviceName = v; }, "off"),
+            "Shown in the admin site so you can recognise and revoke this computer.",
+          ),
+          el("button", { class: "cc-btn cc-btn-primary cc-btn-block", type: "submit", disabled: loginPending }, loginPending ? "Signing in…" : "Sign in"),
+        ]),
+        el("div", { class: "cc-divider" }, [el("span", { text: "or" })]),
+        el("button", { class: "cc-btn cc-btn-block", disabled: loginPending, onclick: () => post({ type: "pairDevice" }) }, "Pair with a one-time code"),
+        el("p", { class: "cc-muted cc-small cc-login-hint", text: "Use https:// normally. http:// is accepted for localhost, or for a direct server IP when the local agent runs with CCP_ALLOW_INSECURE_HTTP=true (traffic is then unencrypted)." }),
+      ]),
+    ]);
   }
 
   function renderApprovals() {
@@ -334,23 +428,27 @@
     } else {
       parts.push(renderHeader());
       parts.push(...renderBanners());
-      parts.push(renderApprovals());
-      if (activeTab === "chat") {
-        parts.push(renderWorkspaceBar());
-        parts.push(renderSessions());
-        parts.push(renderChat());
+      if (state.snapshot && !state.snapshot.paired) {
+        parts.push(renderLogin());
       } else {
-        parts.push(el("div", { class: "cc-tabs" }, [
-          el("button", { class: `cc-tab ${activeTab === "chat" ? "cc-tab-active" : ""}`, onclick: () => setTab("chat") }, "Chat"),
-          el("button", { class: `cc-tab ${activeTab === "workspaces" ? "cc-tab-active" : ""}`, onclick: () => setTab("workspaces") }, "Workspaces"),
-        ]));
-        parts.push(renderWorkspacesTab());
-      }
-      if (activeTab === "chat") {
-        parts.push(el("div", { class: "cc-tabs cc-tabs-bottom" }, [
-          el("button", { class: `cc-tab ${activeTab === "chat" ? "cc-tab-active" : ""}`, onclick: () => setTab("chat") }, "Chat"),
-          el("button", { class: `cc-tab ${activeTab === "workspaces" ? "cc-tab-active" : ""}`, onclick: () => setTab("workspaces") }, "Workspaces"),
-        ]));
+        parts.push(renderApprovals());
+        if (activeTab === "chat") {
+          parts.push(renderWorkspaceBar());
+          parts.push(renderSessions());
+          parts.push(renderChat());
+        } else {
+          parts.push(el("div", { class: "cc-tabs" }, [
+            el("button", { class: `cc-tab ${activeTab === "chat" ? "cc-tab-active" : ""}`, onclick: () => setTab("chat") }, "Chat"),
+            el("button", { class: `cc-tab ${activeTab === "workspaces" ? "cc-tab-active" : ""}`, onclick: () => setTab("workspaces") }, "Workspaces"),
+          ]));
+          parts.push(renderWorkspacesTab());
+        }
+        if (activeTab === "chat") {
+          parts.push(el("div", { class: "cc-tabs cc-tabs-bottom" }, [
+            el("button", { class: `cc-tab ${activeTab === "chat" ? "cc-tab-active" : ""}`, onclick: () => setTab("chat") }, "Chat"),
+            el("button", { class: `cc-tab ${activeTab === "workspaces" ? "cc-tab-active" : ""}`, onclick: () => setTab("workspaces") }, "Workspaces"),
+          ]));
+        }
       }
     }
     const previous = document.getElementById("transcript");
@@ -369,6 +467,8 @@
     const msg = event.data;
     if (!msg || msg.type !== "state") return;
     state = msg.state;
+    loginPending = false;
+    if (state && state.snapshot && state.snapshot.paired) loginDraft.password = "";
     render();
   });
 

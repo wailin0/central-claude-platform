@@ -5,6 +5,16 @@
 
 export type Platform = "macos" | "windows";
 
+export type AccountRole = "admin" | "user";
+
+/** Public account fields safe to send to clients (never includes the password hash). */
+export type AccountPublic = {
+  id: string;
+  username: string;
+  displayName: string;
+  role: AccountRole;
+};
+
 export type Device = {
   id: string;
   displayName: string;
@@ -15,6 +25,8 @@ export type Device = {
   /** SHA-256 hex hash of the device credential. Never the raw credential. */
   credentialHash: string;
   agentVersion?: string | null;
+  /** Account that owns this device (null for legacy owner-paired devices). */
+  userId?: string | null;
 };
 
 export type Workspace = {
@@ -44,7 +56,7 @@ export type Session = {
   lastError: string | null;
 };
 
-export type AuditActorType = "owner" | "device" | "system";
+export type AuditActorType = "owner" | "account" | "device" | "system";
 export type AuditOutcome = "allowed" | "denied" | "failed";
 
 export type AuditEvent = {
